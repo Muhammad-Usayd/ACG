@@ -1,0 +1,555 @@
+import 'dotenv/config';
+import cors from 'cors';
+import express from 'express';
+import http from 'http';
+import path from 'path';
+import { createServer as createViteServer } from 'vite';
+import {
+  AuthenticatedRequest,
+  hashPassword,
+  optionalAuth,
+  requireAuth,
+  signAuthToken,
+  validatePassword,
+  validateUsername,
+  verifyPassword,
+} from './server/auth.ts';
+import {
+  createUser,
+  findUserById,
+  findUserByUsernameLower,
+  getFullUserPayload,
+  getLeaderboardData,
+  getTopGhostReplay,
+  initDb,
+  insertScore,
+  purchaseUserUpgrade,
+  saveUserGarageCosmetics,
+  settleUserRun,
+  updateUserProfile,
+} from './server/db.ts';
+import { attachMultiplayerWebSocket, roomExists } from './server/rooms.ts';
+import { isValidAvatarValue } from './src/game/avatars.ts';
+import {
+  GhostSample,
+  SoloGameMode,
+  UpgradeKey,
+  VALID_GAME_MODES,
+  sanitizeGarageState,
+  sanitizeGhostSamples,
+} from './src/game/progression.ts';
+import { CAR_CLASSES, CarCustomization, VALID_CAR_IDS } from './src/game/vehicles.ts';
+
+const PORT = Number(process.env.PORT || 3000);
+const VALID_CLASS_FILTERS = new Set(CAR_CLASSES.map((c) => `class:${c.id}`));
+const VALID_MODE_FILTERS = new Set(['all', 'classic', 'blitz', 'endless', 'hardcore', 'multiplayer']);
+const DEFAULT_ALLOWED_ORIGIN = 'https://usaydzwebgame.netlify.app';
+const LOCALHOST_ORIGIN_RE = /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i;
+
+function buildAllowedOrigins(): Set<string> {
+  const raw = process.env.ALLOWED_ORIGINS?.trim();
+  const list = raw ? raw.split(',') : [DEFAULT_ALLOWED_ORIGIN];
+  const origins = new Set<string>();
+  for (const item of list) {
+    const cleaned = item.trim().replace(/\/$/, '');
+    if (cleaned) origins.add(cleaned);
+  }
+  const appUrl = process.env.APP_URL?.trim().replace(/\/$/, '');
+  if (process.env.NODE_ENV !== 'production' && appUrl) {
+    origins.add(appUrl);
+  }
+  return origins;
+}
+
+async function startServer(): Promise<void> {
+  await initDb();
+
+  const app = express();
+  const allowedOrigins = buildAllowedOrigins();
+  const isDev = process.env.NODE_ENV !== 'production';
+
+  app.use(
+    cors({
+      origin(origin, callback) {
+        if (!origin) {
+          callback(null, true);
+          return;
+        }
+        const normalized = origin.replace(/\/$/, '');
+        if (allowedOrigins.has(normalized) || (isDev && LOCALHOST_ORIGIN_RE.test(normalized))) {
+          callback(null, true);
+          return;
+        }
+        callback(null, false);
+      },
+      methods: ['GET', 'POST', 'OPTIONS'],
+      allowedHeaders: ['Content-Type', 'Authorization'],
+    })
+  );
+
+  app.use(express.json({ limit: '256kb' }));
+
+  // === Health ===
+  app.get('/api/health', (_req, res) => {
+    res.json({ ok: true });
+  });
+
+  // === Authentication Routes ===
+  app.post('/api/auth/register', async (req, res) => {
+    try {
+      const uCheck = validateUsername(req.body?.username);
+      if (!uCheck.ok) {
+        res.status(400).json({ error: uCheck.error });
+        return;
+      }
+      const pCheck = validatePassword(req.body?.password);
+      if (!pCheck.ok) {
+        res.status(400).json({ error: pCheck.error });
+        return;
+      }
+
+      const rawAvatar = req.body?.avatar;
+      if (!isValidAvatarValue(rawAvatar)) {
+        res.status(400).json({ error: 'Invalid profile picture format or size.' });
+        return;
+      }
+      const avatar = typeof rawAvatar === 'string' && rawAvatar.length > 0 ? rawAvatar : null;
+
+      const usernameLower = uCheck.username.toLowerCase();
+      const existing = await findUserByUsernameLower(usernameLower);
+      if (existing) {
+        res.status(409).json({ error: 'That username is already taken.' });
+        return;
+      }
+
+      const initialGarage = req.body?.garage ? sanitizeGarageState(req.body.garage) : undefined;
+      const passwordHash = hashPassword(pCheck.password);
+      const created = await createUser(
+        uCheck.username,
+        usernameLower,
+        passwordHash,
+        avatar,
+        initialGarage
+      );
+      const token = signAuthToken({ id: created.id, username: created.username });
+      const userPayload = await getFullUserPayload(created);
+
+      res.status(201).json({
+        token,
+        user: userPayload,
+      });
+    } catch (err) {
+      console.error('Register error:', err);
+      res.status(500).json({ error: 'Unable to create account right now.' });
+    }
+  });
+
+  app.post('/api/auth/login', async (req, res) => {
+    try {
+      const uCheck = validateUsername(req.body?.username);
+      if (!uCheck.ok) {
+        res.status(400).json({ error: 'Enter a valid username and password.' });
+        return;
+      }
+      const password = typeof req.body?.password === 'string' ? req.body.password : '';
+      if (!password) {
+        res.status(400).json({ error: 'Password is required.' });
+        return;
+      }
+
+      const user = await findUserByUsernameLower(uCheck.username.toLowerCase());
+      if (!user || !verifyPassword(password, user.password_hash)) {
+        res.status(401).json({ error: 'Invalid username or password.' });
+        return;
+      }
+
+      const token = signAuthToken({ id: user.id, username: user.username });
+      const userPayload = await getFullUserPayload(user);
+      res.json({
+        token,
+        user: userPayload,
+      });
+    } catch (err) {
+      console.error('Login error:', err);
+      res.status(500).json({ error: 'Unable to sign in right now.' });
+    }
+  });
+
+  app.get('/api/auth/me', requireAuth, async (req: AuthenticatedRequest, res) => {
+    try {
+      if (!req.user) {
+        res.status(401).json({ error: 'Authentication required.' });
+        return;
+      }
+      const dbUser = await findUserById(req.user.id);
+      if (!dbUser) {
+        res.status(401).json({ error: 'Account not found.' });
+        return;
+      }
+      const userPayload = await getFullUserPayload(dbUser);
+      res.json({ user: userPayload });
+    } catch (err) {
+      console.error('Auth/me error:', err);
+      res.status(500).json({ error: 'Unable to verify session right now.' });
+    }
+  });
+
+  app.post('/api/auth/profile', requireAuth, async (req: AuthenticatedRequest, res) => {
+    try {
+      if (!req.user) {
+        res.status(401).json({ error: 'Authentication required.' });
+        return;
+      }
+      const dbUser = await findUserById(req.user.id);
+      if (!dbUser) {
+        res.status(401).json({ error: 'Account not found.' });
+        return;
+      }
+
+      const uCheck = validateUsername(req.body?.username);
+      if (!uCheck.ok) {
+        res.status(400).json({ error: uCheck.error });
+        return;
+      }
+
+      const rawAvatar = req.body?.avatar;
+      if (!isValidAvatarValue(rawAvatar)) {
+        res.status(400).json({ error: 'Invalid profile picture format or size.' });
+        return;
+      }
+      const avatar = typeof rawAvatar === 'string' && rawAvatar.length > 0 ? rawAvatar : null;
+
+      const usernameLower = uCheck.username.toLowerCase();
+      if (usernameLower !== dbUser.username_lower) {
+        const existing = await findUserByUsernameLower(usernameLower);
+        if (existing && existing.id !== dbUser.id) {
+          res.status(409).json({ error: 'That username is already taken.' });
+          return;
+        }
+      }
+
+      let nextPasswordHash: string | undefined;
+      const newPasswordRaw = typeof req.body?.newPassword === 'string' ? req.body.newPassword : '';
+      if (newPasswordRaw.length > 0) {
+        const currentPassword =
+          typeof req.body?.currentPassword === 'string' ? req.body.currentPassword : '';
+        if (!currentPassword || !verifyPassword(currentPassword, dbUser.password_hash)) {
+          res.status(401).json({ error: 'Current password is incorrect.' });
+          return;
+        }
+        const pCheck = validatePassword(newPasswordRaw);
+        if (!pCheck.ok) {
+          res.status(400).json({ error: pCheck.error });
+          return;
+        }
+        nextPasswordHash = hashPassword(pCheck.password);
+      }
+
+      const updated = await updateUserProfile({
+        userId: dbUser.id,
+        username: uCheck.username,
+        usernameLower,
+        avatar,
+        passwordHash: nextPasswordHash,
+      });
+
+      if (!updated) {
+        res.status(404).json({ error: 'Account not found.' });
+        return;
+      }
+
+      const token = signAuthToken({ id: updated.id, username: updated.username });
+      const userPayload = await getFullUserPayload(updated);
+      res.json({
+        token,
+        user: userPayload,
+      });
+    } catch (err) {
+      console.error('Profile update error:', err);
+      res.status(500).json({ error: 'Unable to update profile right now.' });
+    }
+  });
+
+  // === Cloud Garage, Upgrades, Career & Missions ===
+  app.get('/api/career', requireAuth, async (req: AuthenticatedRequest, res) => {
+    try {
+      if (!req.user) {
+        res.status(401).json({ error: 'Authentication required.' });
+        return;
+      }
+      const dbUser = await findUserById(req.user.id);
+      if (!dbUser) {
+        res.status(401).json({ error: 'Account not found.' });
+        return;
+      }
+      const userPayload = await getFullUserPayload(dbUser);
+      res.json({
+        credits: userPayload.credits,
+        careerXp: userPayload.careerXp,
+        stats: userPayload.stats,
+        garage: userPayload.garage,
+        missions: userPayload.missions,
+      });
+    } catch (err) {
+      console.error('Career fetch error:', err);
+      res.status(500).json({ error: 'Unable to load driver career right now.' });
+    }
+  });
+
+  app.post('/api/garage', requireAuth, async (req: AuthenticatedRequest, res) => {
+    try {
+      if (!req.user) {
+        res.status(401).json({ error: 'Authentication required.' });
+        return;
+      }
+      const selectedCar =
+        typeof req.body?.selectedCar === 'string' && VALID_CAR_IDS.has(req.body.selectedCar)
+          ? req.body.selectedCar
+          : 'apex';
+      const customizations =
+        req.body?.customizations && typeof req.body.customizations === 'object'
+          ? (req.body.customizations as Record<string, CarCustomization>)
+          : {};
+
+      const updatedGarage = await saveUserGarageCosmetics(
+        req.user.id,
+        selectedCar,
+        customizations
+      );
+      if (!updatedGarage) {
+        res.status(404).json({ error: 'Account not found.' });
+        return;
+      }
+      res.json({ garage: updatedGarage });
+    } catch (err) {
+      console.error('Garage sync error:', err);
+      res.status(500).json({ error: 'Unable to sync garage right now.' });
+    }
+  });
+
+  app.post('/api/garage/upgrade', requireAuth, async (req: AuthenticatedRequest, res) => {
+    try {
+      if (!req.user) {
+        res.status(401).json({ error: 'Authentication required.' });
+        return;
+      }
+      const carSpec = typeof req.body?.carSpec === 'string' ? req.body.carSpec : '';
+      const upgradeKey = typeof req.body?.upgradeKey === 'string' ? (req.body.upgradeKey as UpgradeKey) : ('' as UpgradeKey);
+      const outcome = await purchaseUserUpgrade(req.user.id, carSpec, upgradeKey);
+      if (outcome.ok === false) {
+        res.status(outcome.status).json({ error: outcome.error });
+        return;
+      }
+      res.json({ credits: outcome.credits, garage: outcome.garage });
+    } catch (err) {
+      console.error('Upgrade purchase error:', err);
+      res.status(500).json({ error: 'Unable to purchase upgrade right now.' });
+    }
+  });
+
+  app.post('/api/runs/settle', requireAuth, async (req: AuthenticatedRequest, res) => {
+    try {
+      if (!req.user) {
+        res.status(401).json({ error: 'Authentication required.' });
+        return;
+      }
+      const runKey = typeof req.body?.runKey === 'string' ? req.body.runKey : '';
+      const score = Number(req.body?.score);
+      const distanceKm = Number(req.body?.distanceKm);
+      const nearMisses = Number(req.body?.nearMisses);
+      const takedowns = Number(req.body?.takedowns);
+      const bossesDefeated = Number(req.body?.bossesDefeated ?? 0);
+      const isMultiplayer = Boolean(req.body?.isMultiplayer);
+
+      if (
+        !Number.isFinite(score) ||
+        score < 0 ||
+        score > 5_000_000 ||
+        !Number.isFinite(distanceKm) ||
+        distanceKm < 0 ||
+        distanceKm > 500 ||
+        !Number.isFinite(nearMisses) ||
+        nearMisses < 0 ||
+        nearMisses > 10000 ||
+        !Number.isFinite(takedowns) ||
+        takedowns < 0 ||
+        takedowns > 10000 ||
+        !Number.isFinite(bossesDefeated) ||
+        bossesDefeated < 0 ||
+        bossesDefeated > 200
+      ) {
+        res.status(400).json({ error: 'Invalid run telemetry.' });
+        return;
+      }
+
+      const settled = await settleUserRun({
+        userId: req.user.id,
+        runKey: runKey || `run_${req.user.id}_${Date.now()}`,
+        score: Math.floor(score),
+        distanceKm: Number(distanceKm.toFixed(2)),
+        nearMisses: Math.floor(nearMisses),
+        takedowns: Math.floor(takedowns),
+        bossesDefeated: Math.floor(bossesDefeated),
+        isMultiplayer,
+      });
+
+      if (!settled) {
+        res.status(404).json({ error: 'Account not found.' });
+        return;
+      }
+      res.json(settled);
+    } catch (err) {
+      console.error('Run settlement error:', err);
+      res.status(500).json({ error: 'Unable to settle run rewards right now.' });
+    }
+  });
+
+  // === Leaderboard & Ghost Routes ===
+  app.get('/api/leaderboard', optionalAuth, async (req: AuthenticatedRequest, res) => {
+    try {
+      const rawCar = typeof req.query.car === 'string' ? req.query.car : 'all';
+      const carFilter =
+        rawCar === 'all' || VALID_CAR_IDS.has(rawCar) || VALID_CLASS_FILTERS.has(rawCar)
+          ? rawCar
+          : 'all';
+      const rawMode = typeof req.query.mode === 'string' ? req.query.mode : 'all';
+      const modeFilter = VALID_MODE_FILTERS.has(rawMode) ? rawMode : 'all';
+
+      const data = await getLeaderboardData(carFilter, modeFilter, req.user?.id ?? null, 25);
+      res.json(data);
+    } catch (err) {
+      console.error('Leaderboard fetch error:', err);
+      res.status(500).json({ error: 'Unable to load leaderboard right now.' });
+    }
+  });
+
+  app.get('/api/ghost', async (req, res) => {
+    try {
+      const rawMode = typeof req.query.mode === 'string' ? req.query.mode : 'classic';
+      const gameMode: SoloGameMode = VALID_GAME_MODES.has(rawMode as SoloGameMode)
+        ? (rawMode as SoloGameMode)
+        : 'classic';
+      const rawCar = typeof req.query.car === 'string' ? req.query.car : undefined;
+      const ghost = await getTopGhostReplay(gameMode, rawCar);
+      res.json({ ghost });
+    } catch (err) {
+      console.error('Ghost fetch error:', err);
+      res.status(500).json({ error: 'Unable to load ghost replay.' });
+    }
+  });
+
+  app.post('/api/leaderboard', requireAuth, async (req: AuthenticatedRequest, res) => {
+    try {
+      if (!req.user) {
+        res.status(401).json({ error: 'Authentication required.' });
+        return;
+      }
+      const dbUser = await findUserById(req.user.id);
+      if (!dbUser) {
+        res.status(401).json({ error: 'Account not found.' });
+        return;
+      }
+
+      const carSpec = typeof req.body?.carSpec === 'string' ? req.body.carSpec : '';
+      if (!VALID_CAR_IDS.has(carSpec)) {
+        res.status(400).json({ error: 'Invalid car specification.' });
+        return;
+      }
+
+      const score = Number(req.body?.score);
+      const distanceKm = Number(req.body?.distanceKm);
+      const sector = Number(req.body?.sector);
+      const peakSpeedKmh = Number(req.body?.peakSpeedKmh);
+      const nearMisses = Number(req.body?.nearMisses);
+      const takedowns = Number(req.body?.takedowns);
+      const mode = req.body?.mode === 'multiplayer' ? 'multiplayer' : 'solo';
+      const rawGameMode = typeof req.body?.gameMode === 'string' ? req.body.gameMode : 'classic';
+      const gameMode: SoloGameMode = VALID_GAME_MODES.has(rawGameMode as SoloGameMode)
+        ? (rawGameMode as SoloGameMode)
+        : 'classic';
+
+      if (
+        !Number.isFinite(score) ||
+        score < 0 ||
+        score > 5_000_000 ||
+        !Number.isFinite(distanceKm) ||
+        distanceKm < 0 ||
+        distanceKm > 500 ||
+        !Number.isFinite(sector) ||
+        sector < 1 ||
+        sector > 100 ||
+        !Number.isFinite(peakSpeedKmh) ||
+        peakSpeedKmh < 0 ||
+        peakSpeedKmh > 450 ||
+        !Number.isFinite(nearMisses) ||
+        nearMisses < 0 ||
+        nearMisses > 10000 ||
+        !Number.isFinite(takedowns) ||
+        takedowns < 0 ||
+        takedowns > 10000
+      ) {
+        res.status(400).json({ error: 'Invalid score submission payload.' });
+        return;
+      }
+
+      let ghostSamples: GhostSample[] | undefined;
+      if (Array.isArray(req.body?.ghostSamples)) {
+        ghostSamples = sanitizeGhostSamples(req.body.ghostSamples);
+      }
+
+      const id = await insertScore({
+        userId: dbUser.id,
+        username: dbUser.username,
+        carSpec,
+        score: Math.floor(score),
+        distanceKm: Number(distanceKm.toFixed(2)),
+        sector: Math.floor(sector),
+        peakSpeedKmh: Math.floor(peakSpeedKmh),
+        nearMisses: Math.floor(nearMisses),
+        takedowns: Math.floor(takedowns),
+        mode,
+        gameMode,
+        ghostCustomization: req.body?.ghostCustomization as CarCustomization | undefined,
+        ghostSamples,
+      });
+
+      const board = await getLeaderboardData('all', gameMode, dbUser.id, 25);
+      res.status(201).json({ id, myRank: board.myEntry?.rank ?? null });
+    } catch (err) {
+      console.error('Leaderboard submit error:', err);
+      res.status(500).json({ error: 'Unable to save score right now.' });
+    }
+  });
+
+  // === Room Check ===
+  app.get('/api/rooms/:code', (req, res) => {
+    const code = String(req.params.code || '');
+    res.json(roomExists(code));
+  });
+
+  const server = http.createServer(app);
+  attachMultiplayerWebSocket(server);
+
+  if (process.env.NODE_ENV !== 'production') {
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  } else {
+    const distDir = path.resolve(process.cwd(), 'dist');
+    app.use(express.static(distDir));
+    app.get('/{*path}', (_req, res) => {
+      res.sendFile(path.join(distDir, 'index.html'));
+    });
+  }
+
+  server.listen(PORT, '0.0.0.0', () => {
+    console.log(`Redline Runner server listening on http://0.0.0.0:${PORT}`);
+  });
+}
+
+startServer().catch((err) => {
+  console.error('Failed to start server:', err);
+  process.exit(1);
+});

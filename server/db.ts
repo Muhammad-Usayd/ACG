@@ -1,0 +1,833 @@
+import { createClient, type Client, type InValue, type Row } from '@libsql/client';
+import fs from 'fs';
+import path from 'path';
+import {
+  CAR_SPECS,
+  CarCustomization,
+  CarSpecId,
+  VALID_CAR_IDS,
+  getCarSpec,
+  sanitizeCustomization,
+} from '../src/game/vehicles.ts';
+import {
+  CloudGarageState,
+  DriverStats,
+  EMPTY_DRIVER_STATS,
+  GhostReplay,
+  GhostSample,
+  MISSION_CATALOG,
+  MissionProgressView,
+  RunSettlementResult,
+  SoloGameMode,
+  UPGRADE_DEFS,
+  UpgradeKey,
+  VALID_GAME_MODES,
+  computeRunRewards,
+  getDailyPeriodKey,
+  getNextUpgradeCost,
+  getWeeklyPeriodKey,
+  sanitizeGarageState,
+  sanitizeGhostSamples,
+  sanitizeUpgrades,
+} from '../src/game/progression.ts';
+
+export interface DbUser {
+  id: number;
+  username: string;
+  username_lower: string;
+  password_hash: string;
+  avatar: string | null;
+  credits: number;
+  career_xp: number;
+  total_distance_km: number;
+  total_takedowns: number;
+  total_near_misses: number;
+  total_bosses: number;
+  total_runs: number;
+  best_score: number;
+  garage_json: string | null;
+  created_at: number;
+}
+
+export interface LeaderboardEntry {
+  rank: number;
+  userId: number;
+  username: string;
+  avatar: string | null;
+  carSpec: string;
+  score: number;
+  distanceKm: number;
+  sector: number;
+  peakSpeedKmh: number;
+  nearMisses: number;
+  takedowns: number;
+  mode: string;
+  gameMode: SoloGameMode;
+  careerXp: number;
+  createdAt: number;
+}
+
+function createDbClient(): Client {
+  const tursoUrl = process.env.TURSO_DATABASE_URL?.trim();
+  const tursoAuthToken = process.env.TURSO_AUTH_TOKEN?.trim();
+
+  if (tursoUrl) {
+    return createClient({
+      url: tursoUrl,
+      authToken: tursoAuthToken || undefined,
+    });
+  }
+
+  const dataDir = path.resolve(process.cwd(), 'data');
+  if (!fs.existsSync(dataDir)) {
+    fs.mkdirSync(dataDir, { recursive: true });
+  }
+  return createClient({
+    url: `file:${path.join(dataDir, 'redline.db')}`,
+  });
+}
+
+const client = createDbClient();
+
+const USER_SELECT_COLS = `
+  id, username, username_lower, password_hash, avatar,
+  credits, career_xp, total_distance_km, total_takedowns,
+  total_near_misses, total_bosses, total_runs, best_score,
+  garage_json, created_at
+`;
+
+export async function initDb(): Promise<void> {
+  await client.executeMultiple(`
+    CREATE TABLE IF NOT EXISTS users (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      username TEXT NOT NULL,
+      username_lower TEXT NOT NULL UNIQUE,
+      password_hash TEXT NOT NULL,
+      avatar TEXT,
+      credits INTEGER NOT NULL DEFAULT 0,
+      career_xp INTEGER NOT NULL DEFAULT 0,
+      total_distance_km REAL NOT NULL DEFAULT 0,
+      total_takedowns INTEGER NOT NULL DEFAULT 0,
+      total_near_misses INTEGER NOT NULL DEFAULT 0,
+      total_bosses INTEGER NOT NULL DEFAULT 0,
+      total_runs INTEGER NOT NULL DEFAULT 0,
+      best_score INTEGER NOT NULL DEFAULT 0,
+      garage_json TEXT,
+      created_at INTEGER NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS scores (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      user_id INTEGER NOT NULL,
+      username TEXT NOT NULL,
+      car_spec TEXT NOT NULL,
+      score INTEGER NOT NULL,
+      distance_km REAL NOT NULL,
+      sector INTEGER NOT NULL,
+      peak_speed_kmh INTEGER NOT NULL,
+      near_misses INTEGER NOT NULL,
+      takedowns INTEGER NOT NULL,
+      mode TEXT NOT NULL DEFAULT 'solo',
+      game_mode TEXT NOT NULL DEFAULT 'classic',
+      ghost_json TEXT,
+      created_at INTEGER NOT NULL,
+      FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+    );
+
+    CREATE TABLE IF NOT EXISTS user_missions (
+      user_id INTEGER NOT NULL,
+      mission_id TEXT NOT NULL,
+      period_key TEXT NOT NULL,
+      progress REAL NOT NULL DEFAULT 0,
+      completed INTEGER NOT NULL DEFAULT 0,
+      reward_claimed INTEGER NOT NULL DEFAULT 0,
+      PRIMARY KEY (user_id, mission_id, period_key),
+      FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+    );
+
+    CREATE TABLE IF NOT EXISTS settled_runs (
+      run_key TEXT PRIMARY KEY,
+      user_id INTEGER NOT NULL,
+      created_at INTEGER NOT NULL,
+      FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_scores_user_score ON scores(user_id, score DESC);
+    CREATE INDEX IF NOT EXISTS idx_scores_car_score ON scores(car_spec, score DESC);
+  `);
+
+  // Safe idempotent column migrations for existing databases
+  const usersInfo = await client.execute('PRAGMA table_info(users)');
+  const userCols = new Set(usersInfo.rows.map((r) => String(r.name)));
+  const userMigrations: [string, string][] = [
+    ['avatar', 'ALTER TABLE users ADD COLUMN avatar TEXT'],
+    ['credits', 'ALTER TABLE users ADD COLUMN credits INTEGER NOT NULL DEFAULT 0'],
+    ['career_xp', 'ALTER TABLE users ADD COLUMN career_xp INTEGER NOT NULL DEFAULT 0'],
+    ['total_distance_km', 'ALTER TABLE users ADD COLUMN total_distance_km REAL NOT NULL DEFAULT 0'],
+    ['total_takedowns', 'ALTER TABLE users ADD COLUMN total_takedowns INTEGER NOT NULL DEFAULT 0'],
+    ['total_near_misses', 'ALTER TABLE users ADD COLUMN total_near_misses INTEGER NOT NULL DEFAULT 0'],
+    ['total_bosses', 'ALTER TABLE users ADD COLUMN total_bosses INTEGER NOT NULL DEFAULT 0'],
+    ['total_runs', 'ALTER TABLE users ADD COLUMN total_runs INTEGER NOT NULL DEFAULT 0'],
+    ['best_score', 'ALTER TABLE users ADD COLUMN best_score INTEGER NOT NULL DEFAULT 0'],
+    ['garage_json', 'ALTER TABLE users ADD COLUMN garage_json TEXT'],
+  ];
+  for (const [col, sql] of userMigrations) {
+    if (!userCols.has(col)) {
+      await client.execute(sql);
+    }
+  }
+
+  const scoresInfo = await client.execute('PRAGMA table_info(scores)');
+  const scoreCols = new Set(scoresInfo.rows.map((r) => String(r.name)));
+  if (!scoreCols.has('game_mode')) {
+    await client.execute("ALTER TABLE scores ADD COLUMN game_mode TEXT NOT NULL DEFAULT 'classic'");
+  }
+  if (!scoreCols.has('ghost_json')) {
+    await client.execute('ALTER TABLE scores ADD COLUMN ghost_json TEXT');
+  }
+
+  await client.execute(
+    'CREATE INDEX IF NOT EXISTS idx_scores_mode_car_score ON scores(game_mode, car_spec, score DESC)'
+  );
+}
+
+function mapUserRow(row: Row): DbUser {
+  return {
+    id: Number(row.id),
+    username: String(row.username),
+    username_lower: String(row.username_lower),
+    password_hash: String(row.password_hash),
+    avatar: row.avatar !== null && row.avatar !== undefined ? String(row.avatar) : null,
+    credits: Number(row.credits ?? 0),
+    career_xp: Number(row.career_xp ?? 0),
+    total_distance_km: Number(row.total_distance_km ?? 0),
+    total_takedowns: Number(row.total_takedowns ?? 0),
+    total_near_misses: Number(row.total_near_misses ?? 0),
+    total_bosses: Number(row.total_bosses ?? 0),
+    total_runs: Number(row.total_runs ?? 0),
+    best_score: Number(row.best_score ?? 0),
+    garage_json: row.garage_json !== null && row.garage_json !== undefined ? String(row.garage_json) : null,
+    created_at: Number(row.created_at),
+  };
+}
+
+export function extractDriverStats(user: DbUser): DriverStats {
+  return {
+    credits: Math.max(0, Math.floor(user.credits || 0)),
+    careerXp: Math.max(0, Math.floor(user.career_xp || 0)),
+    totalDistanceKm: Number((user.total_distance_km || 0).toFixed(2)),
+    totalTakedowns: Math.max(0, Math.floor(user.total_takedowns || 0)),
+    totalNearMisses: Math.max(0, Math.floor(user.total_near_misses || 0)),
+    totalBosses: Math.max(0, Math.floor(user.total_bosses || 0)),
+    totalRuns: Math.max(0, Math.floor(user.total_runs || 0)),
+    bestScore: Math.max(0, Math.floor(user.best_score || 0)),
+  };
+}
+
+export function extractCloudGarage(user: DbUser): CloudGarageState {
+  if (!user.garage_json) {
+    return sanitizeGarageState({});
+  }
+  try {
+    return sanitizeGarageState(JSON.parse(user.garage_json));
+  } catch {
+    return sanitizeGarageState({});
+  }
+}
+
+export async function findUserByUsernameLower(usernameLower: string): Promise<DbUser | undefined> {
+  const result = await client.execute({
+    sql: `SELECT ${USER_SELECT_COLS} FROM users WHERE username_lower = ?`,
+    args: [usernameLower],
+  });
+  const row = result.rows[0];
+  return row ? mapUserRow(row) : undefined;
+}
+
+export async function findUserById(id: number): Promise<DbUser | undefined> {
+  const result = await client.execute({
+    sql: `SELECT ${USER_SELECT_COLS} FROM users WHERE id = ?`,
+    args: [id],
+  });
+  const row = result.rows[0];
+  return row ? mapUserRow(row) : undefined;
+}
+
+export async function createUser(
+  username: string,
+  usernameLower: string,
+  passwordHash: string,
+  avatar: string | null = null,
+  initialGarage?: CloudGarageState
+): Promise<DbUser> {
+  const now = Date.now();
+  const cleanGarage = initialGarage
+    ? sanitizeGarageState({ selectedCar: initialGarage.selectedCar, customizations: initialGarage.customizations })
+    : sanitizeGarageState({});
+  const result = await client.execute({
+    sql: `INSERT INTO users (
+      username, username_lower, password_hash, avatar,
+      credits, career_xp, total_distance_km, total_takedowns,
+      total_near_misses, total_bosses, total_runs, best_score,
+      garage_json, created_at
+    ) VALUES (?, ?, ?, ?, 0, 0, 0, 0, 0, 0, 0, 0, ?, ?)`,
+    args: [username, usernameLower, passwordHash, avatar, JSON.stringify(cleanGarage), now],
+  });
+  return {
+    id: Number(result.lastInsertRowid),
+    username,
+    username_lower: usernameLower,
+    password_hash: passwordHash,
+    avatar,
+    credits: 0,
+    career_xp: 0,
+    total_distance_km: 0,
+    total_takedowns: 0,
+    total_near_misses: 0,
+    total_bosses: 0,
+    total_runs: 0,
+    best_score: 0,
+    garage_json: JSON.stringify(cleanGarage),
+    created_at: now,
+  };
+}
+
+export async function updateUserProfile(params: {
+  userId: number;
+  username: string;
+  usernameLower: string;
+  avatar: string | null;
+  passwordHash?: string;
+}): Promise<DbUser | undefined> {
+  if (params.passwordHash) {
+    await client.execute({
+      sql: 'UPDATE users SET username = ?, username_lower = ?, avatar = ?, password_hash = ? WHERE id = ?',
+      args: [params.username, params.usernameLower, params.avatar, params.passwordHash, params.userId],
+    });
+  } else {
+    await client.execute({
+      sql: 'UPDATE users SET username = ?, username_lower = ?, avatar = ? WHERE id = ?',
+      args: [params.username, params.usernameLower, params.avatar, params.userId],
+    });
+  }
+
+  await client.execute({
+    sql: 'UPDATE scores SET username = ? WHERE user_id = ?',
+    args: [params.username, params.userId],
+  });
+
+  return findUserById(params.userId);
+}
+
+export async function getUserMissions(userId: number, now = new Date()): Promise<MissionProgressView[]> {
+  const dailyKey = getDailyPeriodKey(now);
+  const weeklyKey = getWeeklyPeriodKey(now);
+
+  const result = await client.execute({
+    sql: 'SELECT mission_id, period_key, progress, completed FROM user_missions WHERE user_id = ? AND period_key IN (?, ?)',
+    args: [userId, dailyKey, weeklyKey],
+  });
+
+  const rowMap = new Map<string, { progress: number; completed: boolean }>();
+  for (const r of result.rows) {
+    rowMap.set(`${String(r.mission_id)}:${String(r.period_key)}`, {
+      progress: Number(r.progress ?? 0),
+      completed: Number(r.completed ?? 0) === 1,
+    });
+  }
+
+  return MISSION_CATALOG.map((def) => {
+    const periodKey = def.cadence === 'daily' ? dailyKey : weeklyKey;
+    const saved = rowMap.get(`${def.id}:${periodKey}`);
+    const progress = saved ? Math.min(def.target, saved.progress) : 0;
+    const completed = saved ? saved.completed || progress >= def.target : false;
+    return {
+      ...def,
+      progress: def.metric === 'distanceKm' ? Number(progress.toFixed(2)) : Math.floor(progress),
+      completed,
+      periodKey,
+    };
+  });
+}
+
+export async function getFullUserPayload(user: DbUser) {
+  const stats = extractDriverStats(user);
+  const garage = extractCloudGarage(user);
+  const missions = await getUserMissions(user.id);
+  return {
+    id: user.id,
+    username: user.username,
+    avatar: user.avatar,
+    credits: stats.credits,
+    careerXp: stats.careerXp,
+    stats,
+    garage,
+    missions,
+  };
+}
+
+export async function saveUserGarageCosmetics(
+  userId: number,
+  selectedCar: CarSpecId,
+  customizations: Record<string, CarCustomization>
+): Promise<CloudGarageState | null> {
+  const user = await findUserById(userId);
+  if (!user) return null;
+
+  const existing = extractCloudGarage(user);
+  const clean = sanitizeGarageState({
+    selectedCar,
+    customizations,
+    upgrades: existing.upgrades, // Keep server-authoritative upgrades untouched
+  });
+
+  await client.execute({
+    sql: 'UPDATE users SET garage_json = ? WHERE id = ?',
+    args: [JSON.stringify(clean), userId],
+  });
+  return clean;
+}
+
+export async function purchaseUserUpgrade(
+  userId: number,
+  carSpec: CarSpecId,
+  upgradeKey: UpgradeKey
+): Promise<
+  | { ok: true; credits: number; garage: CloudGarageState }
+  | { ok: false; status: number; error: string }
+> {
+  if (!VALID_CAR_IDS.has(carSpec)) {
+    return { ok: false, status: 400, error: 'Invalid vehicle ID.' };
+  }
+  if (!UPGRADE_DEFS.some((u) => u.key === upgradeKey)) {
+    return { ok: false, status: 400, error: 'Invalid upgrade category.' };
+  }
+
+  const tx = await client.transaction('write');
+  try {
+    const res = await tx.execute({
+      sql: 'SELECT credits, garage_json FROM users WHERE id = ?',
+      args: [userId],
+    });
+    const row = res.rows[0];
+    if (!row) {
+      await tx.rollback();
+      return { ok: false, status: 404, error: 'Account not found.' };
+    }
+
+    const currentCredits = Math.max(0, Math.floor(Number(row.credits ?? 0)));
+    const garage = row.garage_json
+      ? sanitizeGarageState(JSON.parse(String(row.garage_json)))
+      : sanitizeGarageState({});
+
+    const carUp = sanitizeUpgrades(garage.upgrades[carSpec]);
+    const currentStage = carUp[upgradeKey];
+    const cost = getNextUpgradeCost(currentStage);
+
+    if (cost === null) {
+      await tx.rollback();
+      return { ok: false, status: 400, error: 'That component is already at Stage 3 max.' };
+    }
+    if (currentCredits < cost) {
+      await tx.rollback();
+      return { ok: false, status: 400, error: `Need ${cost.toLocaleString()} CR to install this stage.` };
+    }
+
+    const nextCredits = currentCredits - cost;
+    carUp[upgradeKey] = currentStage + 1;
+    garage.upgrades[carSpec] = carUp;
+
+    await tx.execute({
+      sql: 'UPDATE users SET credits = ?, garage_json = ? WHERE id = ?',
+      args: [nextCredits, JSON.stringify(garage), userId],
+    });
+
+    await tx.commit();
+    return { ok: true, credits: nextCredits, garage };
+  } catch (err) {
+    try {
+      await tx.rollback();
+    } catch {
+      // ignore rollback error
+    }
+    throw err;
+  }
+}
+
+export async function settleUserRun(params: {
+  userId: number;
+  runKey: string;
+  score: number;
+  distanceKm: number;
+  nearMisses: number;
+  takedowns: number;
+  bossesDefeated: number;
+  isMultiplayer: boolean;
+}): Promise<RunSettlementResult | null> {
+  const now = new Date();
+  const dailyKey = getDailyPeriodKey(now);
+  const weeklyKey = getWeeklyPeriodKey(now);
+
+  const tx = await client.transaction('write');
+  try {
+    // Check idempotency key so a single run cannot be settled twice
+    const cleanKey = params.runKey.trim().slice(0, 80);
+    if (cleanKey) {
+      const existingSettle = await tx.execute({
+        sql: 'SELECT run_key FROM settled_runs WHERE run_key = ?',
+        args: [cleanKey],
+      });
+      if (existingSettle.rows.length > 0) {
+        await tx.rollback();
+        const user = await findUserById(params.userId);
+        if (!user) return null;
+        return {
+          raceCredits: 0,
+          missionCredits: 0,
+          totalCreditsEarned: 0,
+          xpEarned: 0,
+          completedMissions: [],
+          stats: extractDriverStats(user),
+          missions: await getUserMissions(params.userId, now),
+        };
+      }
+      await tx.execute({
+        sql: 'INSERT INTO settled_runs (run_key, user_id, created_at) VALUES (?, ?, ?)',
+        args: [cleanKey, params.userId, Date.now()],
+      });
+    }
+
+    const userRes = await tx.execute({
+      sql: `SELECT ${USER_SELECT_COLS} FROM users WHERE id = ?`,
+      args: [params.userId],
+    });
+    const userRow = userRes.rows[0];
+    if (!userRow) {
+      await tx.rollback();
+      return null;
+    }
+
+    const dbUser = mapUserRow(userRow);
+    const { raceCredits, xpEarned } = computeRunRewards({
+      score: params.score,
+      distanceKm: params.distanceKm,
+      nearMisses: params.nearMisses,
+      takedowns: params.takedowns,
+      bossesDefeated: params.bossesDefeated,
+      isMultiplayer: params.isMultiplayer,
+    });
+
+    // Update missions & compute mission bonus credits
+    const missionRes = await tx.execute({
+      sql: 'SELECT mission_id, period_key, progress, completed, reward_claimed FROM user_missions WHERE user_id = ? AND period_key IN (?, ?)',
+      args: [params.userId, dailyKey, weeklyKey],
+    });
+    const missionRows = new Map<
+      string,
+      { progress: number; completed: boolean; rewardClaimed: boolean }
+    >();
+    for (const r of missionRes.rows) {
+      missionRows.set(`${String(r.mission_id)}:${String(r.period_key)}`, {
+        progress: Number(r.progress ?? 0),
+        completed: Number(r.completed ?? 0) === 1,
+        rewardClaimed: Number(r.reward_claimed ?? 0) === 1,
+      });
+    }
+
+    let missionCredits = 0;
+    const completedMissions: string[] = [];
+
+    for (const def of MISSION_CATALOG) {
+      const periodKey = def.cadence === 'daily' ? dailyKey : weeklyKey;
+      const prev = missionRows.get(`${def.id}:${periodKey}`) ?? {
+        progress: 0,
+        completed: false,
+        rewardClaimed: false,
+      };
+
+      let delta = 0;
+      if (def.metric === 'nearMisses') delta = params.nearMisses;
+      else if (def.metric === 'distanceKm') delta = params.distanceKm;
+      else if (def.metric === 'takedowns') delta = params.takedowns;
+      else if (def.metric === 'bosses') delta = params.bossesDefeated;
+      else if (def.metric === 'runs') delta = 1;
+
+      const nextProgress = Math.min(def.target, prev.progress + Math.max(0, delta));
+      const nowCompleted = prev.completed || nextProgress >= def.target;
+      let rewardClaimed = prev.rewardClaimed;
+
+      if (nowCompleted && !rewardClaimed) {
+        rewardClaimed = true;
+        missionCredits += def.rewardCredits;
+        completedMissions.push(def.id);
+      }
+
+      await tx.execute({
+        sql: `INSERT INTO user_missions (user_id, mission_id, period_key, progress, completed, reward_claimed)
+              VALUES (?, ?, ?, ?, ?, ?)
+              ON CONFLICT(user_id, mission_id, period_key)
+              DO UPDATE SET progress = excluded.progress, completed = excluded.completed, reward_claimed = excluded.reward_claimed`,
+        args: [
+          params.userId,
+          def.id,
+          periodKey,
+          nextProgress,
+          nowCompleted ? 1 : 0,
+          rewardClaimed ? 1 : 0,
+        ],
+      });
+    }
+
+    const totalCreditsEarned = raceCredits + missionCredits;
+    const nextCredits = dbUser.credits + totalCreditsEarned;
+    const nextXp = dbUser.career_xp + xpEarned;
+    const nextDist = Number((dbUser.total_distance_km + params.distanceKm).toFixed(2));
+    const nextTakedowns = dbUser.total_takedowns + params.takedowns;
+    const nextNearMisses = dbUser.total_near_misses + params.nearMisses;
+    const nextBosses = dbUser.total_bosses + params.bossesDefeated;
+    const nextRuns = dbUser.total_runs + 1;
+    const nextBest = Math.max(dbUser.best_score, Math.floor(params.score));
+
+    await tx.execute({
+      sql: `UPDATE users
+            SET credits = ?, career_xp = ?, total_distance_km = ?, total_takedowns = ?,
+                total_near_misses = ?, total_bosses = ?, total_runs = ?, best_score = ?
+            WHERE id = ?`,
+      args: [
+        nextCredits,
+        nextXp,
+        nextDist,
+        nextTakedowns,
+        nextNearMisses,
+        nextBosses,
+        nextRuns,
+        nextBest,
+        params.userId,
+      ],
+    });
+
+    await tx.commit();
+
+    const updatedStats: DriverStats = {
+      credits: nextCredits,
+      careerXp: nextXp,
+      totalDistanceKm: nextDist,
+      totalTakedowns: nextTakedowns,
+      totalNearMisses: nextNearMisses,
+      totalBosses: nextBosses,
+      totalRuns: nextRuns,
+      bestScore: nextBest,
+    };
+
+    const missions = await getUserMissions(params.userId, now);
+    return {
+      raceCredits,
+      missionCredits,
+      totalCreditsEarned,
+      xpEarned,
+      completedMissions,
+      stats: updatedStats,
+      missions,
+    };
+  } catch (err) {
+    try {
+      await tx.rollback();
+    } catch {
+      // ignore rollback error
+    }
+    throw err;
+  }
+}
+
+export async function insertScore(params: {
+  userId: number;
+  username: string;
+  carSpec: string;
+  score: number;
+  distanceKm: number;
+  sector: number;
+  peakSpeedKmh: number;
+  nearMisses: number;
+  takedowns: number;
+  mode: 'solo' | 'multiplayer';
+  gameMode: SoloGameMode;
+  ghostCustomization?: CarCustomization;
+  ghostSamples?: GhostSample[];
+}): Promise<number> {
+  let ghostJson: string | null = null;
+  if (params.mode === 'solo' && params.ghostSamples && params.ghostSamples.length >= 4) {
+    const cleanSamples = sanitizeGhostSamples(params.ghostSamples);
+    if (cleanSamples.length >= 4) {
+      const cleanCustom = sanitizeCustomization(
+        params.ghostCustomization,
+        getCarSpec(params.carSpec).defaultCustomization
+      );
+      ghostJson = JSON.stringify({
+        customization: cleanCustom,
+        samples: cleanSamples,
+      });
+    }
+  }
+
+  const result = await client.execute({
+    sql: `INSERT INTO scores (
+      user_id, username, car_spec, score, distance_km, sector,
+      peak_speed_kmh, near_misses, takedowns, mode, game_mode, ghost_json, created_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    args: [
+      params.userId,
+      params.username,
+      params.carSpec,
+      params.score,
+      params.distanceKm,
+      params.sector,
+      params.peakSpeedKmh,
+      params.nearMisses,
+      params.takedowns,
+      params.mode,
+      params.gameMode,
+      ghostJson,
+      Date.now(),
+    ],
+  });
+
+  await client.execute({
+    sql: 'UPDATE users SET best_score = MAX(best_score, ?) WHERE id = ?',
+    args: [params.score, params.userId],
+  });
+
+  return Number(result.lastInsertRowid);
+}
+
+export async function getLeaderboardData(
+  carFilter: string,
+  modeFilter: string,
+  currentUserId: number | null,
+  limit = 25
+): Promise<{ entries: LeaderboardEntry[]; myEntry: LeaderboardEntry | null; totalPlayers: number }> {
+  const conditions: string[] = [];
+  const args: InValue[] = [];
+
+  if (modeFilter === 'multiplayer') {
+    conditions.push("mode = 'multiplayer'");
+  } else if (VALID_GAME_MODES.has(modeFilter as SoloGameMode)) {
+    conditions.push('game_mode = ?');
+    args.push(modeFilter);
+  }
+
+  if (carFilter.startsWith('class:')) {
+    const classId = carFilter.slice(6);
+    const matchingIds = CAR_SPECS.filter((c) => c.carClass === classId).map((c) => c.id);
+    if (matchingIds.length > 0) {
+      conditions.push(`car_spec IN (${matchingIds.map(() => '?').join(', ')})`);
+      args.push(...matchingIds);
+    }
+  } else if (carFilter !== 'all') {
+    conditions.push('car_spec = ?');
+    args.push(carFilter);
+  }
+
+  const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
+
+  const baseQuery = `
+    WITH ranked AS (
+      SELECT
+        user_id, username, car_spec, score, distance_km, sector,
+        peak_speed_kmh, near_misses, takedowns, mode, game_mode, created_at,
+        ROW_NUMBER() OVER (PARTITION BY user_id ORDER BY score DESC, id ASC) AS rn
+      FROM scores
+      ${whereClause}
+    )
+    SELECT r.user_id, r.username, u.avatar AS avatar, COALESCE(u.career_xp, 0) AS career_xp,
+           r.car_spec, r.score, r.distance_km, r.sector,
+           r.peak_speed_kmh, r.near_misses, r.takedowns, r.mode, r.game_mode, r.created_at
+    FROM ranked r
+    LEFT JOIN users u ON u.id = r.user_id
+    WHERE r.rn = 1
+    ORDER BY r.score DESC, r.created_at ASC
+  `;
+
+  const result = await client.execute({ sql: baseQuery, args });
+
+  const allEntries: LeaderboardEntry[] = result.rows.map((row, idx) => {
+    const gm = String(row.game_mode ?? 'classic');
+    return {
+      rank: idx + 1,
+      userId: Number(row.user_id),
+      username: String(row.username),
+      avatar: row.avatar !== null && row.avatar !== undefined ? String(row.avatar) : null,
+      carSpec: String(row.car_spec),
+      score: Number(row.score),
+      distanceKm: Number(row.distance_km),
+      sector: Number(row.sector),
+      peakSpeedKmh: Number(row.peak_speed_kmh),
+      nearMisses: Number(row.near_misses),
+      takedowns: Number(row.takedowns),
+      mode: String(row.mode) === 'multiplayer' ? 'multiplayer' : 'solo',
+      gameMode: VALID_GAME_MODES.has(gm as SoloGameMode) ? (gm as SoloGameMode) : 'classic',
+      careerXp: Number(row.career_xp ?? 0),
+      createdAt: Number(row.created_at),
+    };
+  });
+
+  const myEntry =
+    currentUserId !== null ? allEntries.find((e) => e.userId === currentUserId) ?? null : null;
+
+  return {
+    entries: allEntries.slice(0, limit),
+    myEntry,
+    totalPlayers: allEntries.length,
+  };
+}
+
+export async function getTopGhostReplay(
+  gameMode: SoloGameMode,
+  carSpec?: string
+): Promise<GhostReplay | null> {
+  const tryQuery = async (filterByCar: boolean): Promise<GhostReplay | null> => {
+    const sql = filterByCar
+      ? `SELECT username, car_spec, score, game_mode, ghost_json
+         FROM scores
+         WHERE mode = 'solo' AND game_mode = ? AND car_spec = ? AND ghost_json IS NOT NULL
+         ORDER BY score DESC, id ASC
+         LIMIT 1`
+      : `SELECT username, car_spec, score, game_mode, ghost_json
+         FROM scores
+         WHERE mode = 'solo' AND game_mode = ? AND ghost_json IS NOT NULL
+         ORDER BY score DESC, id ASC
+         LIMIT 1`;
+    const args: InValue[] = filterByCar && carSpec ? [gameMode, carSpec] : [gameMode];
+    const res = await client.execute({ sql, args });
+    const row = res.rows[0];
+    if (!row || !row.ghost_json) return null;
+
+    try {
+      const parsed = JSON.parse(String(row.ghost_json)) as {
+        customization?: Partial<CarCustomization>;
+        samples?: unknown;
+      };
+      const samples = sanitizeGhostSamples(parsed.samples);
+      if (samples.length < 4) return null;
+      const specId = String(row.car_spec);
+      return {
+        username: String(row.username),
+        carSpec: VALID_CAR_IDS.has(specId) ? specId : 'apex',
+        customization: sanitizeCustomization(
+          parsed.customization,
+          getCarSpec(specId).defaultCustomization
+        ),
+        score: Number(row.score),
+        gameMode,
+        samples,
+      };
+    } catch {
+      return null;
+    }
+  };
+
+  if (carSpec && VALID_CAR_IDS.has(carSpec)) {
+    const carSpecific = await tryQuery(true);
+    if (carSpecific) return carSpecific;
+  }
+  return tryQuery(false);
+}

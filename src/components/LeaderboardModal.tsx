@@ -1,0 +1,300 @@
+import React, { useEffect, useState } from 'react';
+import { X, Trophy } from 'lucide-react';
+import { API_URL } from '../api';
+import {
+  AuthUser,
+  CAR_CLASSES,
+  CarSpecId,
+  LeaderboardEntry,
+  SOLO_GAME_MODES,
+  getCarSpec,
+  getCareerRankInfo,
+} from '../game/types';
+import { DriverAvatar } from './DriverAvatar';
+
+interface LeaderboardModalProps {
+  authToken: string | null;
+  authUser: AuthUser | null;
+  selectedCar: CarSpecId;
+  initialModeFilter?: string;
+  onClose: () => void;
+  onOpenAuth: () => void;
+}
+
+const MODE_FILTER_TABS = [
+  { id: 'all', label: 'All Modes' },
+  ...SOLO_GAME_MODES.map((m) => ({ id: m.id, label: m.label })),
+  { id: 'multiplayer', label: 'Multiplayer' },
+];
+
+export const LeaderboardModal: React.FC<LeaderboardModalProps> = ({
+  authToken,
+  authUser,
+  selectedCar,
+  initialModeFilter = 'all',
+  onClose,
+  onOpenAuth,
+}) => {
+  const [modeFilter, setModeFilter] = useState<string>(initialModeFilter);
+  const [carFilter, setCarFilter] = useState<string>('all');
+  const [entries, setEntries] = useState<LeaderboardEntry[]>([]);
+  const [myEntry, setMyEntry] = useState<LeaderboardEntry | null>(null);
+  const [totalPlayers, setTotalPlayers] = useState(0);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    const load = async () => {
+      setLoading(true);
+      setError(null);
+      try {
+        const headers: Record<string, string> = {};
+        if (authToken) {
+          headers.Authorization = `Bearer ${authToken}`;
+        }
+        const url = `${API_URL}/api/leaderboard?car=${encodeURIComponent(
+          carFilter
+        )}&mode=${encodeURIComponent(modeFilter)}`;
+        const res = await fetch(url, { headers });
+        if (!res.ok) {
+          throw new Error('Failed to load leaderboard');
+        }
+        const data = (await res.json()) as {
+          entries: LeaderboardEntry[];
+          myEntry: LeaderboardEntry | null;
+          totalPlayers: number;
+        };
+        if (!cancelled) {
+          setEntries(data.entries);
+          setMyEntry(data.myEntry);
+          setTotalPlayers(data.totalPlayers);
+        }
+      } catch {
+        if (!cancelled) {
+          setError('Unable to reach leaderboard right now.');
+        }
+      } finally {
+        if (!cancelled) {
+          setLoading(false);
+        }
+      }
+    };
+    void load();
+    return () => {
+      cancelled = true;
+    };
+  }, [carFilter, modeFilter, authToken]);
+
+  const currentCarName = getCarSpec(selectedCar).name;
+
+  const filterTabs = [
+    { id: 'all', label: 'All Cars' },
+    { id: selectedCar, label: currentCarName },
+    ...CAR_CLASSES.map((c) => ({ id: `class:${c.id}`, label: c.label })),
+  ];
+
+  return (
+    <div className="fixed inset-0 z-30 flex items-center justify-center bg-[#090b10]/85 p-3 sm:p-6 overflow-y-auto">
+      <div className="w-full max-w-3xl bg-[#12151d] border border-white/15 p-4 sm:p-7 flex flex-col gap-3.5 my-auto max-h-[92dvh]">
+        <div className="flex items-start justify-between gap-4">
+          <div className="flex items-center gap-3">
+            <div className="h-10 w-10 bg-[#f59e0b]/15 border border-[#f59e0b]/40 flex items-center justify-center text-[#f59e0b] shrink-0">
+              <Trophy className="w-5 h-5" />
+            </div>
+            <div>
+              <span className="text-[11px] font-medium tracking-[0.16em] text-[#94a3b8] uppercase">
+                Global Standings · {totalPlayers} Ranked {totalPlayers === 1 ? 'Driver' : 'Drivers'}
+              </span>
+              <h2 className="font-display text-3xl sm:text-4xl font-extrabold italic tracking-tight text-[#f5f2eb]">
+                Leaderboard
+              </h2>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="Close leaderboard"
+            className="min-h-[44px] min-w-[44px] flex items-center justify-center border border-white/15 bg-[#181c26] text-[#cbd5e1] hover:text-white cursor-pointer shrink-0"
+          >
+            <X className="w-5 h-5" />
+          </button>
+        </div>
+
+        {/* Game Mode Tabs */}
+        <div className="flex items-center gap-1 p-1 bg-[#0c0e12] border border-white/10 overflow-x-auto">
+          {MODE_FILTER_TABS.map((tab) => {
+            const active = modeFilter === tab.id;
+            return (
+              <button
+                key={tab.id}
+                type="button"
+                onClick={() => setModeFilter(tab.id)}
+                className={`min-h-[38px] px-3 text-xs font-semibold tracking-wide transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
+                  active
+                    ? 'bg-[#f59e0b] text-[#0c0e12]'
+                    : 'text-[#94a3b8] hover:text-[#f5f2eb]'
+                }`}
+              >
+                {tab.label}
+              </button>
+            );
+          })}
+        </div>
+
+        {/* Car & Class Filter Tabs */}
+        <div className="flex items-center gap-1.5 p-1 bg-[#0c0e12] border border-white/10 overflow-x-auto">
+          {filterTabs.map((tab) => {
+            const active = carFilter === tab.id;
+            return (
+              <button
+                key={tab.id}
+                type="button"
+                onClick={() => setCarFilter(tab.id)}
+                className={`min-h-[38px] px-3 text-xs font-semibold tracking-wide transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
+                  active
+                    ? 'bg-[#e63946] text-[#f5f2eb]'
+                    : 'text-[#94a3b8] hover:text-[#f5f2eb]'
+                }`}
+              >
+                {tab.label}
+              </button>
+            );
+          })}
+        </div>
+
+        {/* Personal Rank Strip */}
+        {authUser ? (
+          <div className="px-4 py-3 bg-[#181c26] border border-white/10 flex flex-wrap items-center justify-between gap-3 text-sm">
+            <div className="flex items-center gap-2">
+              <DriverAvatar avatar={authUser.avatar} username={authUser.username} sizeClass="w-6 h-6" />
+              <span className="text-xs text-[#94a3b8] uppercase tracking-wider">Your Rank</span>
+              <span className="font-mono-num font-bold text-[#f59e0b]">
+                {myEntry ? `#${myEntry.rank}` : 'Unranked'}
+              </span>
+              <span className="text-[#94a3b8]">·</span>
+              <span className="font-semibold text-[#f5f2eb]">@{authUser.username}</span>
+            </div>
+            {myEntry ? (
+              <div className="flex items-center gap-4 text-xs text-[#cbd5e1]">
+                <span>
+                  Best <strong className="font-mono-num text-[#f5f2eb]">{myEntry.score.toLocaleString()}</strong>
+                </span>
+                <span>
+                  {myEntry.distanceKm.toFixed(2)} km · Sector {myEntry.sector}
+                </span>
+              </div>
+            ) : (
+              <span className="text-xs text-[#94a3b8]">
+                Complete a run in this category to claim a rank.
+              </span>
+            )}
+          </div>
+        ) : (
+          <div className="px-4 py-3 bg-[#181c26] border border-white/10 flex flex-wrap items-center justify-between gap-3">
+            <span className="text-xs text-[#cbd5e1]">
+              Sign in or create an account to submit your high scores to the global leaderboard.
+            </span>
+            <button
+              type="button"
+              onClick={onOpenAuth}
+              className="min-h-[40px] px-4 bg-[#e63946] hover:bg-[#dc2626] text-xs font-semibold text-[#f5f2eb] cursor-pointer whitespace-nowrap"
+            >
+              Sign In / Join
+            </button>
+          </div>
+        )}
+
+        <div className="overflow-y-auto overflow-x-auto border border-white/10 bg-[#0c0e12] flex-1 min-h-[220px]">
+          {loading ? (
+            <div className="p-10 text-center text-sm text-[#94a3b8]">Loading standings...</div>
+          ) : error ? (
+            <div className="p-10 text-center text-sm text-[#ef4444]">{error}</div>
+          ) : entries.length === 0 ? (
+            <div className="p-10 text-center text-sm text-[#94a3b8]">
+              No ranked runs recorded yet for this filter. Be the first to set the pace!
+            </div>
+          ) : (
+            <table className="w-full text-left border-collapse text-sm">
+              <thead>
+                <tr className="border-b border-white/10 text-[11px] font-medium tracking-[0.14em] text-[#94a3b8] uppercase bg-[#141821]">
+                  <th className="py-3 px-3.5">Rank</th>
+                  <th className="py-3 px-3.5">Driver</th>
+                  <th className="py-3 px-3.5">Vehicle</th>
+                  <th className="py-3 px-3.5 text-right">Score</th>
+                  <th className="py-3 px-3.5 text-right hidden sm:table-cell">Distance</th>
+                  <th className="py-3 px-3.5 text-right hidden sm:table-cell">Sector</th>
+                  <th className="py-3 px-3.5 text-right hidden md:table-cell">Peak</th>
+                </tr>
+              </thead>
+              <tbody>
+                {entries.map((row) => {
+                  const isMe = authUser?.id === row.userId;
+                  const rankBadge = getCareerRankInfo(row.careerXp ?? 0).current;
+                  return (
+                    <tr
+                      key={`${row.userId}-${row.rank}`}
+                      className={`border-b border-white/5 ${
+                        isMe ? 'bg-[#e63946]/12' : 'hover:bg-white/[0.03]'
+                      }`}
+                    >
+                      <td className="py-3 px-3.5 font-mono-num font-bold">
+                        <span
+                          className={
+                            row.rank === 1
+                              ? 'text-[#f59e0b]'
+                              : row.rank === 2
+                                ? 'text-[#e2e8f0]'
+                                : row.rank === 3
+                                  ? 'text-[#d97706]'
+                                  : 'text-[#94a3b8]'
+                          }
+                        >
+                          #{row.rank}
+                        </span>
+                      </td>
+                      <td className="py-3 px-3.5 font-semibold text-[#f5f2eb]">
+                        <div className="flex items-center gap-2">
+                          <DriverAvatar avatar={row.avatar} username={row.username} sizeClass="w-6 h-6" />
+                          <div className="min-w-0">
+                            <div className="flex items-center gap-1.5">
+                              <span>@{row.username}</span>
+                              {isMe && (
+                                <span className="text-[10px] font-bold tracking-wider text-[#f59e0b] uppercase">
+                                  You
+                                </span>
+                              )}
+                            </div>
+                            <div
+                              className="text-[10px] font-medium tracking-wider uppercase"
+                              style={{ color: rankBadge.color }}
+                            >
+                              {rankBadge.title}
+                            </div>
+                          </div>
+                        </div>
+                      </td>
+                      <td className="py-3 px-3.5 text-xs text-[#cbd5e1]">{getCarSpec(row.carSpec).name}</td>
+                      <td className="py-3 px-3.5 text-right font-mono-num font-bold text-[#f5f2eb]">
+                        {row.score.toLocaleString()}
+                      </td>
+                      <td className="py-3 px-3.5 text-right font-mono-num text-[#cbd5e1] hidden sm:table-cell">
+                        {row.distanceKm.toFixed(2)} km
+                      </td>
+                      <td className="py-3 px-3.5 text-right font-mono-num text-[#cbd5e1] hidden sm:table-cell">
+                        {row.sector}
+                      </td>
+                      <td className="py-3 px-3.5 text-right font-mono-num text-[#94a3b8] hidden md:table-cell">
+                        {row.peakSpeedKmh} km/h
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+};

@@ -1,0 +1,1548 @@
+import { useCallback, useEffect, useRef, useState } from 'react';
+import {
+  Volume2,
+  VolumeX,
+  Play,
+  Users,
+  Trophy,
+  User,
+  LogOut,
+  Wrench,
+  Pencil,
+  HelpCircle,
+  Target,
+  Coins,
+  Ghost,
+} from 'lucide-react';
+import { API_URL, WS_URL } from './api';
+import { ArcadeAudio } from './game/audio';
+import { GameEngine, RunSummary } from './game/engine';
+import {
+  AuthUser,
+  CAR_CLASSES,
+  CAR_SPECS,
+  CarCustomization,
+  CarSpecId,
+  CarUpgrades,
+  CloudGarageState,
+  DEFAULT_CAR_UPGRADES,
+  DriverStats,
+  EMPTY_DRIVER_STATS,
+  GhostReplay,
+  HudSnapshot,
+  InputState,
+  MISSION_CATALOG,
+  MissionProgressView,
+  MultiplayerStanding,
+  RaceFeedItem,
+  RoomSnapshot,
+  RunSettlementResult,
+  SOLO_GAME_MODES,
+  SoloGameMode,
+  UpgradeKey,
+  VALID_CAR_IDS,
+  computeRunRewards,
+  computeUpgradedSpec,
+  getCarSpec,
+  getCareerRankInfo,
+  getDailyPeriodKey,
+  getNextUpgradeCost,
+  getWeeklyPeriodKey,
+  sanitizeCustomization,
+  sanitizeUpgrades,
+} from './game/types';
+import { CarSpotlightSvg, TitleLogo } from './components/TitleLogo';
+import { GameHUD } from './components/GameHUD';
+import { AuthModal } from './components/AuthModal';
+import { LeaderboardModal } from './components/LeaderboardModal';
+import { MultiplayerModal } from './components/MultiplayerModal';
+import { GarageDrawer } from './components/GarageDrawer';
+import { DriverAvatar } from './components/DriverAvatar';
+import { ProfileModal } from './components/ProfileModal';
+import { HowToPlayModal } from './components/HowToPlayModal';
+import { MissionsCareerModal } from './components/MissionsCareerModal';
+
+const GARAGE_STORAGE_KEY = 'redline_runner_garage_v1';
+const GUEST_CAREER_KEY = 'redline_runner_guest_career_v1';
+
+const INITIAL_HUD: HudSnapshot = {
+  status: 'TITLE',
+  gameMode: 'classic',
+  carSpec: 'apex',
+  score: 0,
+  highScore: 0,
+  speedKmh: 160,
+  nitro: 100,
+  isNitroActive: false,
+  armor: 3,
+  maxArmor: 3,
+  timeLeft: 45,
+  sector: 1,
+  biome: 'canyon',
+  timeOfDay: 'day',
+  weather: 'clear',
+  distanceKm: 0,
+  combo: 1,
+  comboTimer: 0,
+  nearMissCount: 0,
+  takedowns: 0,
+  bossesDefeated: 0,
+  bossActive: false,
+  bossHp: 0,
+  bossMaxHp: 0,
+  ghostEnabled: false,
+  ghostLabel: null,
+  ghostGapKm: null,
+  peakSpeedKmh: 160,
+  sectorBanner: null,
+  calloutText: null,
+  calloutTone: 'amber',
+  isNewBest: false,
+  isMultiplayer: false,
+  multiplayerRank: 1,
+  multiplayerTotal: 1,
+};
+
+interface GuestMissionEntry {
+  periodKey: string;
+  progress: number;
+  completed: boolean;
+}
+
+interface GuestCareerState {
+  stats: DriverStats;
+  missions: Record<string, GuestMissionEntry>;
+}
+
+function detectMobileHardware(): boolean {
+  if (typeof window === 'undefined') return false;
+  const nav = navigator as Navigator & { userAgentData?: { mobile?: boolean } };
+  const isMobileOs =
+    nav.userAgentData?.mobile === true ||
+    /Android|webOS|iPhone|iPad|iPod|BlackBerry|IEMobile|Opera Mini/i.test(navigator.userAgent || '');
+  const coarsePointer = window.matchMedia?.('(pointer: coarse)').matches ?? false;
+  const hasTouch = (navigator.maxTouchPoints ?? 0) > 0;
+  const narrowViewport = window.innerWidth < 768;
+  return isMobileOs || coarsePointer || (hasTouch && window.innerWidth < 1024) || narrowViewport;
+}
+
+function loadLocalGarageState(): CloudGarageState {
+  try {
+    const raw = localStorage.getItem(GARAGE_STORAGE_KEY);
+    if (!raw) return { selectedCar: 'apex', customizations: {}, upgrades: {} };
+    const parsed = JSON.parse(raw) as {
+      selectedCar?: string;
+      customizations?: Record<string, Partial<CarCustomization>>;
+      upgrades?: Record<string, Partial<CarUpgrades>>;
+    };
+    const selectedCar =
+      parsed.selectedCar && VALID_CAR_IDS.has(parsed.selectedCar) ? parsed.selectedCar : 'apex';
+    const cleanMap: Record<string, CarCustomization> = {};
+    if (parsed.customizations && typeof parsed.customizations === 'object') {
+      for (const [id, custom] of Object.entries(parsed.customizations)) {
+        if (VALID_CAR_IDS.has(id)) {
+          cleanMap[id] = sanitizeCustomization(custom, getCarSpec(id).defaultCustomization);
+        }
+      }
+    }
+    const cleanUpgrades: Record<string, CarUpgrades> = {};
+    if (parsed.upgrades && typeof parsed.upgrades === 'object') {
+      for (const [id, up] of Object.entries(parsed.upgrades)) {
+        if (VALID_CAR_IDS.has(id)) {
+          cleanUpgrades[id] = sanitizeUpgrades(up);
+        }
+      }
+    }
+    return { selectedCar, customizations: cleanMap, upgrades: cleanUpgrades };
+  } catch {
+    return { selectedCar: 'apex', customizations: {}, upgrades: {} };
+  }
+}
+
+function loadGuestCareerState(): GuestCareerState {
+  try {
+    const raw = localStorage.getItem(GUEST_CAREER_KEY);
+    if (!raw) return { stats: { ...EMPTY_DRIVER_STATS }, missions: {} };
+    const parsed = JSON.parse(raw) as Partial<GuestCareerState>;
+    const s = parsed.stats;
+    return {
+      stats: {
+        credits: Math.max(0, Number(s?.credits) || 0),
+        careerXp: Math.max(0, Number(s?.careerXp) || 0),
+        totalDistanceKm: Math.max(0, Number(s?.totalDistanceKm) || 0),
+        totalTakedowns: Math.max(0, Number(s?.totalTakedowns) || 0),
+        totalNearMisses: Math.max(0, Number(s?.totalNearMisses) || 0),
+        totalBosses: Math.max(0, Number(s?.totalBosses) || 0),
+        totalRuns: Math.max(0, Number(s?.totalRuns) || 0),
+        bestScore: Math.max(0, Number(s?.bestScore) || 0),
+      },
+      missions: parsed.missions && typeof parsed.missions === 'object' ? parsed.missions : {},
+    };
+  } catch {
+    return { stats: { ...EMPTY_DRIVER_STATS }, missions: {} };
+  }
+}
+
+function buildGuestMissionsView(record: Record<string, GuestMissionEntry>): MissionProgressView[] {
+  const dailyKey = getDailyPeriodKey();
+  const weeklyKey = getWeeklyPeriodKey();
+  return MISSION_CATALOG.map((m) => {
+    const periodKey = m.cadence === 'daily' ? dailyKey : weeklyKey;
+    const saved = record[m.id];
+    const valid = saved && saved.periodKey === periodKey;
+    return {
+      ...m,
+      progress: valid ? Math.min(m.target, saved.progress) : 0,
+      completed: valid ? Boolean(saved.completed) : false,
+      periodKey,
+    };
+  });
+}
+
+function settleGuestRunState(
+  prev: GuestCareerState,
+  summary: RunSummary
+): { next: GuestCareerState; settlement: RunSettlementResult } {
+  const { raceCredits, xpEarned } = computeRunRewards({
+    score: summary.score,
+    distanceKm: summary.distanceKm,
+    nearMisses: summary.nearMissCount,
+    takedowns: summary.takedowns,
+    bossesDefeated: summary.bossesDefeated,
+    isMultiplayer: summary.isMultiplayer,
+  });
+
+  const dailyKey = getDailyPeriodKey();
+  const weeklyKey = getWeeklyPeriodKey();
+  const nextMissions: Record<string, GuestMissionEntry> = { ...prev.missions };
+  let missionCredits = 0;
+  const completedMissions: string[] = [];
+
+  for (const m of MISSION_CATALOG) {
+    const periodKey = m.cadence === 'daily' ? dailyKey : weeklyKey;
+    const existing = nextMissions[m.id];
+    const baseProgress = existing && existing.periodKey === periodKey ? existing.progress : 0;
+    const wasCompleted = existing && existing.periodKey === periodKey ? existing.completed : false;
+
+    let delta = 0;
+    if (m.metric === 'nearMisses') delta = summary.nearMissCount;
+    else if (m.metric === 'distanceKm') delta = summary.distanceKm;
+    else if (m.metric === 'takedowns') delta = summary.takedowns;
+    else if (m.metric === 'bosses') delta = summary.bossesDefeated;
+    else if (m.metric === 'runs') delta = 1;
+
+    const updatedProgress = Math.min(m.target, Number((baseProgress + delta).toFixed(2)));
+    const nowCompleted = wasCompleted || updatedProgress >= m.target;
+    if (!wasCompleted && nowCompleted) {
+      missionCredits += m.rewardCredits;
+      completedMissions.push(m.title);
+    }
+
+    nextMissions[m.id] = {
+      periodKey,
+      progress: updatedProgress,
+      completed: nowCompleted,
+    };
+  }
+
+  const totalCreditsEarned = raceCredits + missionCredits;
+  const nextStats: DriverStats = {
+    credits: prev.stats.credits + totalCreditsEarned,
+    careerXp: prev.stats.careerXp + xpEarned,
+    totalDistanceKm: Number((prev.stats.totalDistanceKm + summary.distanceKm).toFixed(2)),
+    totalTakedowns: prev.stats.totalTakedowns + summary.takedowns,
+    totalNearMisses: prev.stats.totalNearMisses + summary.nearMissCount,
+    totalBosses: prev.stats.totalBosses + summary.bossesDefeated,
+    totalRuns: prev.stats.totalRuns + 1,
+    bestScore: Math.max(prev.stats.bestScore, summary.score),
+  };
+
+  const next: GuestCareerState = { stats: nextStats, missions: nextMissions };
+  return {
+    next,
+    settlement: {
+      raceCredits,
+      missionCredits,
+      totalCreditsEarned,
+      xpEarned,
+      completedMissions,
+      stats: nextStats,
+      missions: buildGuestMissionsView(nextMissions),
+    },
+  };
+}
+
+export default function App() {
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const engineRef = useRef<GameEngine | null>(null);
+  const audioRef = useRef<ArcadeAudio | null>(null);
+  const wsRef = useRef<WebSocket | null>(null);
+  const skipNextCloudSyncRef = useRef(false);
+
+  const [initialGarage] = useState(() => loadLocalGarageState());
+  const [hud, setHud] = useState<HudSnapshot>(INITIAL_HUD);
+  const [selectedCar, setSelectedCar] = useState<CarSpecId>(initialGarage.selectedCar);
+  const [customizations, setCustomizations] = useState<Record<string, CarCustomization>>(
+    initialGarage.customizations
+  );
+  const [guestUpgrades, setGuestUpgrades] = useState<Record<string, CarUpgrades>>(
+    initialGarage.upgrades
+  );
+  const [guestCareer, setGuestCareer] = useState<GuestCareerState>(() => loadGuestCareerState());
+  const [isMuted, setIsMuted] = useState(false);
+
+  // Automatic OS & hardware background detection + mobile tilt/haptics
+  const [isMobileMode, setIsMobileMode] = useState<boolean>(() => detectMobileHardware());
+  const [autoAccelerate, setAutoAccelerate] = useState<boolean>(() => detectMobileHardware());
+  const [tiltEnabled, setTiltEnabled] = useState<boolean>(false);
+  const [hapticsEnabled, setHapticsEnabled] = useState<boolean>(true);
+
+  // Auth state (Bearer token kept in React memory)
+  const [authToken, setAuthToken] = useState<string | null>(null);
+  const [authUser, setAuthUser] = useState<AuthUser | null>(null);
+  const authTokenRef = useRef<string | null>(null);
+  const authUserRef = useRef<AuthUser | null>(null);
+  authTokenRef.current = authToken;
+  authUserRef.current = authUser;
+
+  // Derived Career & Garage State (Cloud if signed in, Guest localStorage otherwise)
+  const activeUpgradesMap = authUser?.garage?.upgrades ?? guestUpgrades;
+  const activeUpgrades = activeUpgradesMap[selectedCar] ?? DEFAULT_CAR_UPGRADES;
+  const activeCredits = authUser ? authUser.credits ?? 0 : guestCareer.stats.credits;
+  const activeCareerXp = authUser ? authUser.careerXp ?? 0 : guestCareer.stats.careerXp;
+  const activeStats = authUser?.stats ?? guestCareer.stats;
+  const activeMissions = authUser?.missions ?? buildGuestMissionsView(guestCareer.missions);
+  const rankInfo = getCareerRankInfo(activeCareerXp);
+
+  const activeSpec = getCarSpec(selectedCar);
+  const effectiveSpec = computeUpgradedSpec(activeSpec, activeUpgrades);
+  const activeCustom = customizations[activeSpec.id] ?? activeSpec.defaultCustomization;
+
+  // Modals & Drawers
+  const [soloMode, setSoloMode] = useState<SoloGameMode>('classic');
+  const [mpQuickMode, setMpQuickMode] = useState<SoloGameMode>('classic');
+  const [showGarage, setShowGarage] = useState(false);
+  const [showMissions, setShowMissions] = useState(false);
+  const [showAuthModal, setShowAuthModal] = useState(false);
+  const [showProfileModal, setShowProfileModal] = useState(false);
+  const [showHelpModal, setShowHelpModal] = useState(false);
+  const [authContextMsg, setAuthContextMsg] = useState<string | null>(null);
+  const [postAuthIntent, setPostAuthIntent] = useState<'multiplayer' | 'leaderboard' | 'save_score' | null>(null);
+  const [showLeaderboard, setShowLeaderboard] = useState(false);
+  const [showMultiplayer, setShowMultiplayer] = useState(false);
+
+  // Upgrades purchase feedback
+  const [upgradingKey, setUpgradingKey] = useState<UpgradeKey | null>(null);
+  const [upgradeError, setUpgradeError] = useState<string | null>(null);
+
+  // Ghost Rival state
+  const [ghostEnabled, setGhostEnabled] = useState(false);
+  const [ghostReplay, setGhostReplay] = useState<GhostReplay | null>(null);
+  const [ghostLoading, setGhostLoading] = useState(false);
+
+  // Score & settlement persistence state
+  const [lastRunSummary, setLastRunSummary] = useState<RunSummary | null>(null);
+  const [lastSettlement, setLastSettlement] = useState<RunSettlementResult | null>(null);
+  const [scoreSaved, setScoreSaved] = useState(false);
+
+  // Multiplayer WebSocket state
+  const [wsConnected, setWsConnected] = useState(false);
+  const [wsError, setWsError] = useState<string | null>(null);
+  const [room, setRoom] = useState<RoomSnapshot | null>(null);
+  const [standings, setStandings] = useState<MultiplayerStanding[] | null>(null);
+  const [raceFeed, setRaceFeed] = useState<RaceFeedItem[]>([]);
+  const [pendingInviteCode, setPendingInviteCode] = useState<string | null>(() => {
+    if (typeof window === 'undefined') return null;
+    const params = new URLSearchParams(window.location.search);
+    const code = params.get('room');
+    return code ? code.trim().toUpperCase() : null;
+  });
+
+  const selectedCarRef = useRef<CarSpecId>(selectedCar);
+  selectedCarRef.current = selectedCar;
+  const activeCustomRef = useRef<CarCustomization>(activeCustom);
+  activeCustomRef.current = activeCustom;
+  const activeUpgradesRef = useRef<CarUpgrades>(activeUpgrades);
+  activeUpgradesRef.current = activeUpgrades;
+  const ghostEnabledRef = useRef<boolean>(ghostEnabled);
+  ghostEnabledRef.current = ghostEnabled;
+  const soloModeRef = useRef<SoloGameMode>(soloMode);
+  soloModeRef.current = soloMode;
+
+  // Persist local guest garage & career
+  useEffect(() => {
+    try {
+      localStorage.setItem(
+        GARAGE_STORAGE_KEY,
+        JSON.stringify({ selectedCar, customizations, upgrades: guestUpgrades })
+      );
+    } catch {
+      // ignore storage errors
+    }
+  }, [selectedCar, customizations, guestUpgrades]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(GUEST_CAREER_KEY, JSON.stringify(guestCareer));
+    } catch {
+      // ignore storage errors
+    }
+  }, [guestCareer]);
+
+  // Debounced cloud garage cosmetic sync when authenticated
+  useEffect(() => {
+    if (!authToken || !authUser) return;
+    if (skipNextCloudSyncRef.current) {
+      skipNextCloudSyncRef.current = false;
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      void fetch(`${API_URL}/api/garage`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${authToken}`,
+        },
+        body: JSON.stringify({ selectedCar, customizations }),
+      }).catch(() => {});
+    }, 450);
+    return () => window.clearTimeout(timer);
+  }, [authToken, authUser, selectedCar, customizations]);
+
+  const fetchGhostForCurrentSetup = useCallback(async (mode: SoloGameMode, carId: CarSpecId) => {
+    setGhostLoading(true);
+    try {
+      const res = await fetch(
+        `${API_URL}/api/ghost?mode=${encodeURIComponent(mode)}&car=${encodeURIComponent(carId)}`
+      );
+      if (res.ok) {
+        const data = (await res.json()) as { ghost: GhostReplay | null };
+        setGhostReplay(data.ghost ?? null);
+      } else {
+        setGhostReplay(null);
+      }
+    } catch {
+      setGhostReplay(null);
+    } finally {
+      setGhostLoading(false);
+    }
+  }, []);
+
+  // Load ghost replay whenever ghost toggle is enabled or mode/car changes
+  useEffect(() => {
+    if (!ghostEnabled) {
+      engineRef.current?.setGhostState(false, null);
+      return;
+    }
+    void fetchGhostForCurrentSetup(soloMode, selectedCar);
+  }, [ghostEnabled, soloMode, selectedCar, fetchGhostForCurrentSetup]);
+
+  useEffect(() => {
+    engineRef.current?.setGhostState(ghostEnabled, ghostReplay);
+  }, [ghostEnabled, ghostReplay]);
+
+  const settleRunOnServer = useCallback(async (token: string, summary: RunSummary) => {
+    const runKey = `run_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+    try {
+      const res = await fetch(`${API_URL}/api/runs/settle`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          runKey,
+          score: summary.score,
+          distanceKm: summary.distanceKm,
+          nearMisses: summary.nearMissCount,
+          takedowns: summary.takedowns,
+          bossesDefeated: summary.bossesDefeated,
+          isMultiplayer: summary.isMultiplayer,
+        }),
+      });
+      if (res.ok) {
+        const settled = (await res.json()) as RunSettlementResult;
+        setLastSettlement(settled);
+        setAuthUser((prev) =>
+          prev
+            ? {
+                ...prev,
+                credits: settled.stats.credits,
+                careerXp: settled.stats.careerXp,
+                stats: settled.stats,
+                missions: settled.missions,
+              }
+            : prev
+        );
+      }
+    } catch {
+      // ignore network glitches
+    }
+  }, []);
+
+  const submitScoreToServer = useCallback(
+    async (token: string, summary: RunSummary) => {
+      try {
+        const res = await fetch(`${API_URL}/api/leaderboard`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify({
+            carSpec: summary.carSpec,
+            score: summary.score,
+            distanceKm: summary.distanceKm,
+            sector: summary.sector,
+            peakSpeedKmh: summary.peakSpeedKmh,
+            nearMisses: summary.nearMissCount,
+            takedowns: summary.takedowns,
+            mode: summary.isMultiplayer ? 'multiplayer' : 'solo',
+            gameMode: summary.gameMode,
+            ghostCustomization: summary.customization,
+            ghostSamples: summary.ghostSamples,
+          }),
+        });
+        if (res.ok) {
+          setScoreSaved(true);
+          if (ghostEnabledRef.current && !summary.isMultiplayer) {
+            void fetchGhostForCurrentSetup(summary.gameMode, summary.carSpec);
+          }
+        }
+      } catch {
+        // ignore network glitches
+      }
+    },
+    [fetchGhostForCurrentSetup]
+  );
+
+  // Background OS/device capability & viewport listener
+  useEffect(() => {
+    const syncHardware = () => {
+      setIsMobileMode(detectMobileHardware());
+      engineRef.current?.resize();
+    };
+    const mql = window.matchMedia?.('(pointer: coarse)');
+    mql?.addEventListener?.('change', syncHardware);
+    window.addEventListener('resize', syncHardware);
+    window.addEventListener('orientationchange', syncHardware);
+    return () => {
+      mql?.removeEventListener?.('change', syncHardware);
+      window.removeEventListener('resize', syncHardware);
+      window.removeEventListener('orientationchange', syncHardware);
+    };
+  }, []);
+
+  // Sync mobile mode, auto-accelerate, and haptics to engine
+  useEffect(() => {
+    setAutoAccelerate(isMobileMode);
+    engineRef.current?.setMobileMode(isMobileMode);
+  }, [isMobileMode]);
+
+  useEffect(() => {
+    engineRef.current?.setAutoAccelerate(autoAccelerate);
+  }, [autoAccelerate]);
+
+  useEffect(() => {
+    engineRef.current?.setHapticsEnabled(hapticsEnabled);
+  }, [hapticsEnabled]);
+
+  // Mobile Gyroscope Tilt-to-Steer listener
+  useEffect(() => {
+    if (!tiltEnabled || !isMobileMode || hud.status !== 'PLAYING') {
+      engineRef.current?.setInput({ tiltSteer: 0 });
+      return;
+    }
+
+    const handleOrientation = (event: DeviceOrientationEvent) => {
+      const isLandscape = window.innerWidth > window.innerHeight;
+      const rawDeg = isLandscape ? event.beta ?? 0 : event.gamma ?? 0;
+      const deadzone = 4;
+      const maxTilt = 28;
+      if (Math.abs(rawDeg) < deadzone) {
+        engineRef.current?.setInput({ tiltSteer: 0 });
+        return;
+      }
+      const signed = rawDeg > 0 ? rawDeg - deadzone : rawDeg + deadzone;
+      const normalized = Math.max(-1, Math.min(1, signed / (maxTilt - deadzone)));
+      engineRef.current?.setInput({ tiltSteer: normalized });
+    };
+
+    window.addEventListener('deviceorientation', handleOrientation);
+    return () => {
+      window.removeEventListener('deviceorientation', handleOrientation);
+      engineRef.current?.setInput({ tiltSteer: 0 });
+    };
+  }, [tiltEnabled, isMobileMode, hud.status]);
+
+  // Sync active vehicle, customization, & upgrades to engine attract mode
+  useEffect(() => {
+    engineRef.current?.setCarSpec(selectedCar, activeCustom, activeUpgrades);
+  }, [selectedCar, activeCustom, activeUpgrades]);
+
+  // Prompt sign-in if arriving via invite link
+  useEffect(() => {
+    if (pendingInviteCode && !authUser) {
+      setAuthContextMsg(`Sign in or create an account to join Room ${pendingInviteCode}.`);
+      setPostAuthIntent('multiplayer');
+      setShowAuthModal(true);
+    }
+  }, [pendingInviteCode, authUser]);
+
+  // Initialize Canvas GameEngine
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+
+    const audio = new ArcadeAudio();
+    const engine = new GameEngine(
+      canvas,
+      audio,
+      (snapshot) => setHud(snapshot),
+      {
+        onRunEnd: (summary) => {
+          setLastRunSummary(summary);
+          setScoreSaved(false);
+          const token = authTokenRef.current;
+          if (token) {
+            void settleRunOnServer(token, summary);
+            void submitScoreToServer(token, summary);
+          } else {
+            setGuestCareer((prev) => {
+              const { next, settlement } = settleGuestRunState(prev, summary);
+              setLastSettlement(settlement);
+              return next;
+            });
+          }
+        },
+        onTelemetry: (telemetry) => {
+          const ws = wsRef.current;
+          if (ws && ws.readyState === WebSocket.OPEN) {
+            ws.send(JSON.stringify({ type: 'race:telemetry', ...telemetry }));
+          }
+        },
+      }
+    );
+
+    const mobileNow = detectMobileHardware();
+    engine.setMobileMode(mobileNow);
+    engine.setAutoAccelerate(mobileNow);
+    engine.setHapticsEnabled(true);
+    engine.setCarSpec(selectedCarRef.current, activeCustomRef.current, activeUpgradesRef.current);
+
+    audioRef.current = audio;
+    engineRef.current = engine;
+    engine.startLoop();
+
+    const handleResize = () => engine.resize();
+    window.addEventListener('resize', handleResize);
+
+    const handleBlur = () => {
+      engine.clearInputs();
+      if (engine.getStatus() === 'PLAYING') {
+        engine.pauseGame();
+      }
+    };
+    const handleVisibility = () => {
+      if (document.hidden) {
+        handleBlur();
+      }
+    };
+    window.addEventListener('blur', handleBlur);
+    document.addEventListener('visibilitychange', handleVisibility);
+
+    const handleKeyDown = (e: KeyboardEvent) => {
+      const tag = (e.target as HTMLElement | null)?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA') return;
+
+      const code = e.code;
+      const status = engine.getStatus();
+
+      if (['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Space'].includes(code)) {
+        e.preventDefault();
+      }
+
+      if (!e.repeat) {
+        if (code === 'KeyM') {
+          audio.unlock();
+          setIsMuted(audio.toggleMute());
+          return;
+        }
+
+        if (status === 'PLAYING' && (code === 'Escape' || code === 'KeyP')) {
+          engine.pauseGame();
+          return;
+        }
+
+        if (status === 'PAUSED' && (code === 'Escape' || code === 'KeyP' || code === 'Enter')) {
+          engine.resumeGame();
+          return;
+        }
+      }
+
+      if (code === 'ArrowLeft' || code === 'KeyA') engine.setInput({ left: true });
+      if (code === 'ArrowRight' || code === 'KeyD') engine.setInput({ right: true });
+      if (code === 'ArrowUp' || code === 'KeyW') engine.setInput({ up: true });
+      if (code === 'ArrowDown' || code === 'KeyS') engine.setInput({ down: true });
+      if (code === 'Space' || code === 'ShiftLeft' || code === 'ShiftRight') {
+        engine.setInput({ nitro: true });
+      }
+    };
+
+    const handleKeyUp = (e: KeyboardEvent) => {
+      const code = e.code;
+      if (code === 'ArrowLeft' || code === 'KeyA') engine.setInput({ left: false });
+      if (code === 'ArrowRight' || code === 'KeyD') engine.setInput({ right: false });
+      if (code === 'ArrowUp' || code === 'KeyW') engine.setInput({ up: false });
+      if (code === 'ArrowDown' || code === 'KeyS') engine.setInput({ down: false });
+      if (code === 'Space' || code === 'ShiftLeft' || code === 'ShiftRight') {
+        engine.setInput({ nitro: false });
+      }
+    };
+
+    window.addEventListener('keydown', handleKeyDown, { passive: false });
+    window.addEventListener('keyup', handleKeyUp);
+
+    return () => {
+      window.removeEventListener('resize', handleResize);
+      window.removeEventListener('blur', handleBlur);
+      document.removeEventListener('visibilitychange', handleVisibility);
+      window.removeEventListener('keydown', handleKeyDown);
+      window.removeEventListener('keyup', handleKeyUp);
+      engine.stopLoop();
+      audio.dispose();
+    };
+  }, [settleRunOnServer, submitScoreToServer]);
+
+  // WebSocket Multiplayer Connection when authenticated
+  useEffect(() => {
+    if (!authToken || !authUser) {
+      if (wsRef.current) {
+        wsRef.current.close();
+        wsRef.current = null;
+      }
+      setWsConnected(false);
+      setRoom(null);
+      setStandings(null);
+      setRaceFeed([]);
+      return;
+    }
+
+    let closedByEffect = false;
+    const ws = new WebSocket(WS_URL);
+    wsRef.current = ws;
+
+    ws.onopen = () => {
+      ws.send(JSON.stringify({ type: 'auth', token: authToken }));
+    };
+
+    ws.onmessage = (event) => {
+      let msg: Record<string, unknown>;
+      try {
+        msg = JSON.parse(String(event.data)) as Record<string, unknown>;
+      } catch {
+        return;
+      }
+
+      const type = String(msg.type || '');
+      if (type === 'auth:ok') {
+        setWsConnected(true);
+        setWsError(null);
+        if (pendingInviteCode) {
+          ws.send(
+            JSON.stringify({
+              type: 'room:join',
+              code: pendingInviteCode,
+              carSpec: selectedCarRef.current,
+              customization: activeCustomRef.current,
+              upgrades: activeUpgradesRef.current,
+            })
+          );
+          setPendingInviteCode(null);
+          window.history.replaceState({}, '', window.location.pathname);
+          setShowMultiplayer(true);
+        }
+      } else if (type === 'auth:error' || type === 'room:error' || type === 'error') {
+        setWsError(String(msg.message || 'Multiplayer error.'));
+      } else if (type === 'room:update') {
+        const nextRoom = msg.room as RoomSnapshot;
+        setRoom(nextRoom);
+        setStandings(null);
+        setWsError(null);
+        if (nextRoom.feed) {
+          setRaceFeed(nextRoom.feed);
+        }
+        if (nextRoom.status === 'LOBBY') {
+          if (engineRef.current && engineRef.current.getStatus() !== 'TITLE') {
+            engineRef.current.returnToTitle();
+          }
+          setShowMultiplayer(true);
+        }
+      } else if (type === 'room:countdown') {
+        setRoom(msg.room as RoomSnapshot);
+        audioRef.current?.unlock();
+        audioRef.current?.playUiTick();
+      } else if (type === 'room:race_start') {
+        const activeRoom = msg.room as RoomSnapshot;
+        setRoom(activeRoom);
+        setStandings(null);
+        setRaceFeed(activeRoom.feed ?? []);
+        setLastSettlement(null);
+        setShowMultiplayer(false);
+        const me = activeRoom.players.find((p) => p.userId === authUserRef.current?.id);
+        const carToUse = me?.carSpec ?? selectedCarRef.current;
+        const customToUse = me?.customization ?? activeCustomRef.current;
+        const upgradesToUse = me?.upgrades ?? activeUpgradesRef.current;
+        const startOffset = me?.xOffset ?? 0;
+        engineRef.current?.startMultiplayerRace(
+          carToUse,
+          activeRoom.trackSeed,
+          authUserRef.current?.id ?? 0,
+          startOffset,
+          activeRoom.players,
+          customToUse,
+          upgradesToUse,
+          activeRoom.gameMode
+        );
+      } else if (type === 'room:telemetry') {
+        const players = msg.players as RoomSnapshot['players'];
+        engineRef.current?.updateRemoteRacers(players);
+      } else if (type === 'room:feed') {
+        const item = msg.item as RaceFeedItem | undefined;
+        if (item) {
+          setRaceFeed((prev) => [item, ...prev].slice(0, 5));
+        }
+      } else if (type === 'room:finished') {
+        const finishedRoom = msg.room as RoomSnapshot;
+        const finalStandings = msg.standings as MultiplayerStanding[];
+        setRoom(finishedRoom);
+        setStandings(finalStandings);
+        engineRef.current?.concludeMultiplayerRace();
+        setShowMultiplayer(true);
+      } else if (type === 'room:left') {
+        setRoom(null);
+        setStandings(null);
+        setRaceFeed([]);
+      }
+    };
+
+    ws.onclose = () => {
+      if (!closedByEffect) {
+        setWsConnected(false);
+      }
+    };
+
+    return () => {
+      closedByEffect = true;
+      ws.close();
+      wsRef.current = null;
+    };
+  }, [authToken, authUser, pendingInviteCode]);
+
+  const sendWs = useCallback((payload: unknown) => {
+    const ws = wsRef.current;
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify(payload));
+    }
+  }, []);
+
+  const handleSelectCar = useCallback(
+    (id: CarSpecId) => {
+      setSelectedCar(id);
+      setUpgradeError(null);
+      const spec = getCarSpec(id);
+      const custom = customizations[id] ?? spec.defaultCustomization;
+      const carUp = activeUpgradesMap[id] ?? DEFAULT_CAR_UPGRADES;
+      engineRef.current?.setCarSpec(id, custom, carUp);
+      audioRef.current?.unlock();
+      audioRef.current?.playUiTick();
+      if (room && room.status === 'LOBBY') {
+        sendWs({ type: 'room:car', carSpec: id, customization: custom, upgrades: carUp });
+      }
+    },
+    [customizations, activeUpgradesMap, room, sendWs]
+  );
+
+  const handleUpdateCustomization = useCallback(
+    (carId: CarSpecId, custom: CarCustomization) => {
+      setCustomizations((prev) => ({ ...prev, [carId]: custom }));
+      if (carId === selectedCar) {
+        engineRef.current?.setCarCustomization(custom);
+        if (room && room.status === 'LOBBY') {
+          sendWs({
+            type: 'room:car',
+            carSpec: carId,
+            customization: custom,
+            upgrades: activeUpgradesRef.current,
+          });
+        }
+      }
+    },
+    [selectedCar, room, sendWs]
+  );
+
+  const handleResetCustomization = useCallback(
+    (carId: CarSpecId) => {
+      const stock = getCarSpec(carId).defaultCustomization;
+      handleUpdateCustomization(carId, stock);
+    },
+    [handleUpdateCustomization]
+  );
+
+  const handlePurchaseUpgrade = useCallback(
+    async (carId: CarSpecId, key: UpgradeKey) => {
+      setUpgradeError(null);
+      if (authToken) {
+        setUpgradingKey(key);
+        try {
+          const res = await fetch(`${API_URL}/api/garage/upgrade`, {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${authToken}`,
+            },
+            body: JSON.stringify({ carSpec: carId, upgradeKey: key }),
+          });
+          const data = (await res.json()) as {
+            credits?: number;
+            garage?: CloudGarageState;
+            error?: string;
+          };
+          if (!res.ok || !data.garage) {
+            setUpgradeError(data.error ?? 'Could not purchase upgrade.');
+            return;
+          }
+          setAuthUser((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  credits: data.credits ?? prev.credits,
+                  garage: data.garage,
+                }
+              : prev
+          );
+          if (carId === selectedCarRef.current) {
+            const nextUp = data.garage.upgrades[carId] ?? DEFAULT_CAR_UPGRADES;
+            engineRef.current?.setCarUpgrades(nextUp);
+            if (room && room.status === 'LOBBY') {
+              sendWs({
+                type: 'room:car',
+                carSpec: carId,
+                customization: activeCustomRef.current,
+                upgrades: nextUp,
+              });
+            }
+          }
+          audioRef.current?.unlock();
+          audioRef.current?.playUiTick();
+        } catch {
+          setUpgradeError('Network error while installing upgrade.');
+        } finally {
+          setUpgradingKey(null);
+        }
+      } else {
+        const currentUp = guestUpgrades[carId] ?? DEFAULT_CAR_UPGRADES;
+        const cost = getNextUpgradeCost(currentUp[key]);
+        if (cost === null) return;
+        if (guestCareer.stats.credits < cost) {
+          setUpgradeError(`Need ${cost} CR to install this stage.`);
+          return;
+        }
+        const nextCarUp: CarUpgrades = { ...currentUp, [key]: currentUp[key] + 1 };
+        setGuestCareer((prev) => ({
+          ...prev,
+          stats: { ...prev.stats, credits: prev.stats.credits - cost },
+        }));
+        setGuestUpgrades((prev) => ({ ...prev, [carId]: nextCarUp }));
+        if (carId === selectedCarRef.current) {
+          engineRef.current?.setCarUpgrades(nextCarUp);
+        }
+        audioRef.current?.unlock();
+        audioRef.current?.playUiTick();
+      }
+    },
+    [authToken, guestUpgrades, guestCareer.stats.credits, room, sendWs]
+  );
+
+  const handleToggleTilt = useCallback(async () => {
+    if (tiltEnabled) {
+      setTiltEnabled(false);
+      return;
+    }
+    const devOrient = window.DeviceOrientationEvent as unknown as {
+      requestPermission?: () => Promise<'granted' | 'denied'>;
+    };
+    if (devOrient && typeof devOrient.requestPermission === 'function') {
+      try {
+        const result = await devOrient.requestPermission();
+        if (result === 'granted') {
+          setTiltEnabled(true);
+        }
+      } catch {
+        // permission denied or blocked
+      }
+    } else {
+      setTiltEnabled(true);
+    }
+  }, [tiltEnabled]);
+
+  const handleStartSolo = useCallback(() => {
+    setLastRunSummary(null);
+    setLastSettlement(null);
+    setScoreSaved(false);
+    engineRef.current?.setGhostState(ghostEnabled, ghostReplay);
+    engineRef.current?.startNewGame(selectedCar, activeCustom, soloMode, activeUpgrades);
+  }, [selectedCar, activeCustom, soloMode, activeUpgrades, ghostEnabled, ghostReplay]);
+
+  const handleToggleMute = useCallback(() => {
+    if (!audioRef.current) return;
+    audioRef.current.unlock();
+    setIsMuted(audioRef.current.toggleMute());
+  }, []);
+
+  const handleOpenMultiplayer = useCallback(() => {
+    if (!authUser) {
+      setAuthContextMsg('Sign in or create a free account to race friends or join Public Quick Match.');
+      setPostAuthIntent('multiplayer');
+      setShowAuthModal(true);
+      return;
+    }
+    setWsError(null);
+    setShowMultiplayer(true);
+  }, [authUser]);
+
+  const handleAuthenticated = useCallback(
+    (token: string, user: AuthUser) => {
+      setAuthToken(token);
+      setAuthUser(user);
+      setShowAuthModal(false);
+      setAuthContextMsg(null);
+
+      if (user.garage) {
+        skipNextCloudSyncRef.current = true;
+        setSelectedCar(user.garage.selectedCar);
+        setCustomizations(user.garage.customizations);
+      }
+
+      if (postAuthIntent === 'save_score' && lastRunSummary) {
+        void settleRunOnServer(token, lastRunSummary);
+        void submitScoreToServer(token, lastRunSummary);
+      } else if (postAuthIntent === 'multiplayer') {
+        setShowMultiplayer(true);
+      } else if (postAuthIntent === 'leaderboard') {
+        setShowLeaderboard(true);
+      }
+      setPostAuthIntent(null);
+    },
+    [postAuthIntent, lastRunSummary, settleRunOnServer, submitScoreToServer]
+  );
+
+  const handleSignOut = useCallback(() => {
+    setAuthToken(null);
+    setAuthUser(null);
+    setRoom(null);
+    setStandings(null);
+    setRaceFeed([]);
+    setShowMultiplayer(false);
+  }, []);
+
+  const handleQuickMatch = useCallback(
+    (mode: SoloGameMode) => {
+      setWsError(null);
+      sendWs({
+        type: 'room:quick_match',
+        carSpec: selectedCar,
+        customization: activeCustom,
+        upgrades: activeUpgrades,
+        gameMode: mode,
+      });
+    },
+    [sendWs, selectedCar, activeCustom, activeUpgrades]
+  );
+
+  const handleCreateRoom = useCallback(
+    (mode: SoloGameMode) => {
+      setWsError(null);
+      sendWs({
+        type: 'room:create',
+        carSpec: selectedCar,
+        customization: activeCustom,
+        upgrades: activeUpgrades,
+        gameMode: mode,
+      });
+    },
+    [sendWs, selectedCar, activeCustom, activeUpgrades]
+  );
+
+  const handleJoinRoom = useCallback(
+    (code: string) => {
+      setWsError(null);
+      sendWs({
+        type: 'room:join',
+        code,
+        carSpec: selectedCar,
+        customization: activeCustom,
+        upgrades: activeUpgrades,
+      });
+    },
+    [sendWs, selectedCar, activeCustom, activeUpgrades]
+  );
+
+  const handleChangeRoomMode = useCallback(
+    (mode: SoloGameMode) => {
+      sendWs({ type: 'room:mode', gameMode: mode });
+    },
+    [sendWs]
+  );
+
+  const handleLeaveRoom = useCallback(() => {
+    sendWs({ type: 'room:leave' });
+    setRoom(null);
+    setStandings(null);
+    setRaceFeed([]);
+    setShowMultiplayer(false);
+    if (engineRef.current && engineRef.current.getStatus() !== 'TITLE') {
+      engineRef.current.returnToTitle();
+    }
+  }, [sendWs]);
+
+  const handleMainMenu = useCallback(() => {
+    if (hud.isMultiplayer) {
+      handleLeaveRoom();
+    } else {
+      engineRef.current?.returnToTitle();
+    }
+  }, [hud.isMultiplayer, handleLeaveRoom]);
+
+  const handleTouchInput = useCallback((partial: Partial<InputState>) => {
+    engineRef.current?.setInput(partial);
+  }, []);
+
+  const activeClassLabel = CAR_CLASSES.find((c) => c.id === activeSpec.carClass)?.label ?? '';
+  const completedMissionCount = activeMissions.filter((m) => m.completed).length;
+
+  return (
+    <main className="relative w-screen h-[100dvh] overflow-hidden bg-[#0c0e12]">
+      {/* Isolated 60fps Canvas Container */}
+      <div className="absolute inset-0">
+        <canvas ref={canvasRef} className="block w-full h-full" />
+      </div>
+
+      {/* TITLE SCREEN: GARAGE SHOWCASE OVER LIVE HIGHWAY */}
+      {hud.status === 'TITLE' && (
+        <div className="fixed inset-0 z-10 flex flex-col justify-between p-4 sm:p-8 lg:p-12 pt-safe pb-safe bg-gradient-to-r from-[#090b10]/94 via-[#090b10]/74 to-[#090b10]/25 overflow-y-auto">
+          {/* Top Utility Bar */}
+          <div className="flex flex-wrap items-center justify-between gap-2.5 shrink-0">
+            <div className="flex flex-wrap items-center gap-2.5 text-xs font-medium tracking-[0.14em] text-[#cbd5e1] uppercase">
+              {hud.highScore > 0 ? (
+                <span>
+                  Best · <strong className="font-mono-num text-[#f59e0b]">{hud.highScore.toLocaleString()}</strong>
+                </span>
+              ) : (
+                <span>{CAR_SPECS.length} Vehicles · 4 Biomes</span>
+              )}
+              <span className="text-white/25">·</span>
+              <span style={{ color: rankInfo.current.color }} className="font-semibold">
+                {rankInfo.current.title}
+              </span>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setShowMissions(true)}
+                className="min-h-[44px] px-3.5 border border-white/15 bg-[#101319]/90 hover:border-white/35 text-xs font-semibold text-[#f5f2eb] flex items-center gap-2 cursor-pointer whitespace-nowrap"
+              >
+                <Target className="w-4 h-4 text-[#e63946]" />
+                <span>Missions ({completedMissionCount}/{activeMissions.length})</span>
+                <span className="font-mono-num text-[#f59e0b] flex items-center gap-1">
+                  <Coins className="w-3.5 h-3.5" />
+                  {activeCredits.toLocaleString()}
+                </span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setShowLeaderboard(true)}
+                className="min-h-[44px] px-3.5 border border-white/15 bg-[#101319]/90 hover:border-white/35 text-xs font-semibold text-[#f5f2eb] flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+              >
+                <Trophy className="w-4 h-4 text-[#f59e0b]" />
+                <span>Leaderboard</span>
+              </button>
+
+              {authUser ? (
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => setShowProfileModal(true)}
+                    title="Edit profile"
+                    aria-label="Edit profile"
+                    className="min-h-[44px] px-3 border border-white/15 bg-[#171c26] hover:border-white/35 text-xs font-semibold text-[#f5f2eb] flex items-center gap-2 cursor-pointer whitespace-nowrap"
+                  >
+                    <DriverAvatar avatar={authUser.avatar} username={authUser.username} sizeClass="w-6 h-6" />
+                    <span>@{authUser.username}</span>
+                    <Pencil className="w-3 h-3 text-[#94a3b8]" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleSignOut}
+                    aria-label="Sign out"
+                    title="Sign out"
+                    className="min-h-[44px] min-w-[44px] flex items-center justify-center border border-white/15 bg-[#101319]/90 text-[#cbd5e1] hover:text-white cursor-pointer"
+                  >
+                    <LogOut className="w-4 h-4" />
+                  </button>
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAuthContextMsg(null);
+                    setPostAuthIntent(null);
+                    setShowAuthModal(true);
+                  }}
+                  className="min-h-[44px] px-3.5 border border-white/15 bg-[#101319]/90 hover:border-white/35 text-xs font-semibold text-[#f5f2eb] flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+                >
+                  <User className="w-4 h-4 text-[#cbd5e1]" />
+                  <span>Sign In</span>
+                </button>
+              )}
+
+              <button
+                type="button"
+                onClick={handleToggleMute}
+                aria-label={isMuted ? 'Unmute audio' : 'Mute audio'}
+                className="min-h-[44px] min-w-[44px] flex items-center justify-center border border-white/15 bg-[#101319]/90 text-[#f5f2eb] hover:border-white/35 transition-colors cursor-pointer"
+              >
+                {isMuted ? <VolumeX className="w-4 h-4" /> : <Volume2 className="w-4 h-4" />}
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setShowHelpModal(true)}
+                aria-label="How to play"
+                title="How to play"
+                className="min-h-[44px] min-w-[44px] flex items-center justify-center border border-white/15 bg-[#101319]/90 text-[#f59e0b] hover:border-white/35 transition-colors cursor-pointer"
+              >
+                <HelpCircle className="w-4 h-4" />
+              </button>
+            </div>
+          </div>
+
+          {/* Center Showcase Stage */}
+          <div className="w-full max-w-2xl flex flex-col gap-4 sm:gap-5 my-auto py-3">
+            <TitleLogo />
+
+            {/* Active Vehicle Garage Showcase Card */}
+            <div className="bg-[#10131a]/92 border border-white/15 p-4 sm:p-5 flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-4">
+              {/* Spotlight SVG */}
+              <div className="flex items-center justify-center bg-[#090b10]/70 border border-white/10 px-4 py-2.5 sm:w-56 shrink-0">
+                <CarSpotlightSvg
+                  spec={activeSpec}
+                  customization={activeCustom}
+                  className="w-full max-w-[200px] h-auto"
+                />
+              </div>
+
+              {/* Specs & Garage Trigger */}
+              <div className="flex-1 flex flex-col justify-between gap-3 min-w-0">
+                <div className="flex items-start justify-between gap-3">
+                  <div className="min-w-0">
+                    <span className="text-[10px] font-semibold tracking-[0.16em] text-[#f59e0b] uppercase">
+                      {activeClassLabel}
+                    </span>
+                    <h2 className="font-display text-2xl sm:text-3xl font-extrabold italic text-[#f5f2eb] leading-none mt-0.5 truncate">
+                      {activeSpec.name}
+                    </h2>
+                    <p className="text-xs text-[#94a3b8] mt-1 truncate">{activeSpec.tagline}</p>
+                  </div>
+                  <span className="font-mono-num text-sm font-bold text-[#f5f2eb] shrink-0">
+                    {effectiveSpec.maxSpeedKmh} <span className="text-[10px] text-[#94a3b8]">KM/H</span>
+                  </span>
+                </div>
+
+                {/* Compact Stat Bars */}
+                <div className="grid grid-cols-3 gap-3 text-[10px] text-[#94a3b8]">
+                  <div className="flex flex-col gap-1">
+                    <span>SPD</span>
+                    <div className="flex gap-0.5">
+                      {[1, 2, 3, 4, 5].map((n) => (
+                        <span
+                          key={n}
+                          className={`flex-1 h-1.5 ${n <= effectiveSpec.speedRating ? 'bg-[#f5f2eb]' : 'bg-white/15'}`}
+                        />
+                      ))}
+                    </div>
+                  </div>
+                  <div className="flex flex-col gap-1">
+                    <span>HDL</span>
+                    <div className="flex gap-0.5">
+                      {[1, 2, 3, 4, 5].map((n) => (
+                        <span
+                          key={n}
+                          className={`flex-1 h-1.5 ${n <= effectiveSpec.handlingRating ? 'bg-[#f59e0b]' : 'bg-white/15'}`}
+                        />
+                      ))}
+                    </div>
+                  </div>
+                  <div className="flex flex-col gap-1">
+                    <span>ARM ({effectiveSpec.maxArmor})</span>
+                    <div className="flex gap-0.5">
+                      {[1, 2, 3, 4, 5].map((n) => (
+                        <span
+                          key={n}
+                          className={`flex-1 h-1.5 ${n <= effectiveSpec.armorRating ? 'bg-[#e63946]' : 'bg-white/15'}`}
+                        />
+                      ))}
+                    </div>
+                  </div>
+                </div>
+
+                <div className="flex items-center justify-between gap-3 pt-1">
+                  <div className="flex items-center gap-2 text-[11px] text-[#cbd5e1]">
+                    <span
+                      className="w-3.5 h-3.5 border border-white/30 inline-block shrink-0"
+                      style={{ backgroundColor: activeCustom.paintColor }}
+                    />
+                    <span className="truncate">Custom Livery</span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setUpgradeError(null);
+                      setShowGarage(true);
+                    }}
+                    className="min-h-[42px] px-4 bg-[#1b202b] hover:bg-[#252d3d] border border-white/20 text-xs font-semibold text-[#f5f2eb] flex items-center gap-2 cursor-pointer whitespace-nowrap"
+                  >
+                    <Wrench className="w-3.5 h-3.5 text-[#f59e0b]" />
+                    <span>Garage &amp; Tune</span>
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            {/* Mode Selector (Classic + 3 Additional Modes) */}
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5 p-1 bg-[#10131a]/92 border border-white/15">
+              {SOLO_GAME_MODES.map((m) => {
+                const active = soloMode === m.id;
+                return (
+                  <button
+                    key={m.id}
+                    type="button"
+                    onClick={() => setSoloMode(m.id)}
+                    className={`px-2.5 py-2 text-left border transition-colors cursor-pointer ${
+                      active
+                        ? 'bg-[#e63946] border-[#e63946] text-[#f5f2eb]'
+                        : 'bg-[#090b10]/60 border-transparent hover:border-white/15 text-[#cbd5e1]'
+                    }`}
+                  >
+                    <div className="text-xs font-bold tracking-wide leading-tight">{m.label}</div>
+                    <div
+                      className={`text-[10px] mt-0.5 truncate ${
+                        active ? 'text-white/85' : 'text-[#94a3b8]'
+                      }`}
+                    >
+                      {m.shortNote}
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+
+            {/* Primary CTAs + Optional Ghost Rival Toggle */}
+            <div className="flex flex-wrap items-center gap-3">
+              <button
+                type="button"
+                onClick={handleStartSolo}
+                className="flex-1 sm:flex-none min-h-[48px] px-7 bg-[#e63946] hover:bg-[#dc2626] text-[#f5f2eb] font-display text-xl font-bold tracking-[0.08em] uppercase flex items-center justify-center gap-2.5 transition-colors cursor-pointer whitespace-nowrap"
+              >
+                <Play className="w-4 h-4 fill-current" />
+                <span>Start Solo</span>
+              </button>
+              <button
+                type="button"
+                onClick={handleOpenMultiplayer}
+                className="flex-1 sm:flex-none min-h-[48px] px-6 bg-[#171c26] hover:bg-[#222938] border border-white/20 text-[#f5f2eb] font-display text-xl font-bold tracking-[0.06em] uppercase flex items-center justify-center gap-2 transition-colors cursor-pointer whitespace-nowrap"
+              >
+                <Users className="w-4 h-4 text-[#f59e0b]" />
+                <span>Multiplayer</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setGhostEnabled((v) => !v)}
+                className={`min-h-[48px] px-4 border text-xs font-semibold flex items-center gap-2 transition-colors cursor-pointer whitespace-nowrap ${
+                  ghostEnabled
+                    ? 'bg-[#38bdf8]/15 border-[#38bdf8]/60 text-[#bae6fd]'
+                    : 'bg-[#101319]/90 border-white/15 text-[#94a3b8] hover:text-[#f5f2eb]'
+                }`}
+              >
+                <Ghost className="w-4 h-4 text-[#38bdf8]" />
+                <span>
+                  {!ghostEnabled
+                    ? 'Ghost: Off'
+                    : ghostLoading
+                      ? 'Loading Ghost...'
+                      : ghostReplay
+                        ? `Ghost: @${ghostReplay.username}`
+                        : 'Ghost: Ready'}
+                </span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Active HUD & Solo Modals */}
+      <GameHUD
+        hud={hud}
+        isMobileMode={isMobileMode}
+        autoAccelerate={autoAccelerate}
+        tiltEnabled={tiltEnabled}
+        hapticsEnabled={hapticsEnabled}
+        authUser={authUser}
+        scoreSaved={scoreSaved}
+        lastSettlement={lastSettlement}
+        raceFeed={raceFeed}
+        isMuted={isMuted}
+        onToggleMute={handleToggleMute}
+        onToggleAutoAccelerate={() => setAutoAccelerate((v) => !v)}
+        onToggleTilt={handleToggleTilt}
+        onToggleHaptics={() => setHapticsEnabled((v) => !v)}
+        onPause={() => engineRef.current?.pauseGame()}
+        onResume={() => engineRef.current?.resumeGame()}
+        onRestart={handleStartSolo}
+        onMainMenu={handleMainMenu}
+        onOpenLeaderboard={() => setShowLeaderboard(true)}
+        onOpenAuthForScore={() => {
+          setAuthContextMsg('Sign in or create an account to save this run to the global leaderboard.');
+          setPostAuthIntent('save_score');
+          setShowAuthModal(true);
+        }}
+        onOpenHelp={() => {
+          if (engineRef.current?.getStatus() === 'PLAYING') {
+            engineRef.current.pauseGame();
+          }
+          setShowHelpModal(true);
+        }}
+        onTouchInput={handleTouchInput}
+      />
+
+      {/* Garage, Performance Tuning & Customizer Drawer */}
+      {showGarage && (
+        <GarageDrawer
+          selectedCar={selectedCar}
+          customizations={customizations}
+          upgrades={activeUpgradesMap}
+          credits={activeCredits}
+          upgradingKey={upgradingKey}
+          upgradeError={upgradeError}
+          onSelectCar={handleSelectCar}
+          onUpdateCustomization={handleUpdateCustomization}
+          onResetCustomization={handleResetCustomization}
+          onPurchaseUpgrade={handlePurchaseUpgrade}
+          onClose={() => setShowGarage(false)}
+        />
+      )}
+
+      {/* Missions & Driver Career Modal */}
+      {showMissions && (
+        <MissionsCareerModal
+          credits={activeCredits}
+          careerXp={activeCareerXp}
+          stats={activeStats}
+          missions={activeMissions}
+          isGuest={!authUser}
+          onOpenAuth={() => {
+            setShowMissions(false);
+            setAuthContextMsg('Sign in or create an account to save credits & upgrades to the cloud.');
+            setPostAuthIntent(null);
+            setShowAuthModal(true);
+          }}
+          onClose={() => setShowMissions(false)}
+        />
+      )}
+
+      {/* Account Sign-In / Register Modal */}
+      {showAuthModal && (
+        <AuthModal
+          contextMessage={authContextMsg}
+          guestGarage={{
+            selectedCar,
+            customizations,
+            upgrades: {},
+          }}
+          onClose={() => {
+            setShowAuthModal(false);
+            setAuthContextMsg(null);
+            setPostAuthIntent(null);
+          }}
+          onAuthenticated={handleAuthenticated}
+        />
+      )}
+
+      {/* Edit Profile Modal */}
+      {showProfileModal && authUser && authToken && (
+        <ProfileModal
+          authToken={authToken}
+          authUser={authUser}
+          onClose={() => setShowProfileModal(false)}
+          onUpdated={(nextToken, nextUser) => {
+            setAuthToken(nextToken);
+            setAuthUser(nextUser);
+            setShowProfileModal(false);
+          }}
+        />
+      )}
+
+      {/* Global Leaderboard Modal */}
+      {showLeaderboard && (
+        <LeaderboardModal
+          authToken={authToken}
+          authUser={authUser}
+          selectedCar={selectedCar}
+          initialModeFilter={hud.status === 'GAME_OVER' ? soloMode : 'all'}
+          onClose={() => setShowLeaderboard(false)}
+          onOpenAuth={() => {
+            setShowLeaderboard(false);
+            setAuthContextMsg('Sign in or create an account to post your scores.');
+            setPostAuthIntent('leaderboard');
+            setShowAuthModal(true);
+          }}
+        />
+      )}
+
+      {/* Multiplayer Hub / Lobby / Countdown / Podium Modal */}
+      {showMultiplayer && authUser && (
+        <MultiplayerModal
+          authUser={authUser}
+          selectedCar={selectedCar}
+          activeCustomization={activeCustom}
+          activeUpgrades={activeUpgrades}
+          selectedQuickMode={mpQuickMode}
+          room={room}
+          standings={standings}
+          lastSettlement={lastSettlement}
+          wsError={wsError}
+          wsConnected={wsConnected}
+          onSelectQuickMode={setMpQuickMode}
+          onQuickMatch={handleQuickMatch}
+          onCreateRoom={handleCreateRoom}
+          onJoinRoom={handleJoinRoom}
+          onChangeRoomMode={handleChangeRoomMode}
+          onLeaveRoom={handleLeaveRoom}
+          onOpenGarage={() => {
+            setUpgradeError(null);
+            setShowGarage(true);
+          }}
+          onToggleReady={() => sendWs({ type: 'room:ready' })}
+          onStartRace={() => sendWs({ type: 'room:start' })}
+          onRematch={() => sendWs({ type: 'room:rematch' })}
+          onClose={() => setShowMultiplayer(false)}
+        />
+      )}
+
+      {/* How To Play Modal */}
+      {showHelpModal && <HowToPlayModal onClose={() => setShowHelpModal(false)} />}
+    </main>
+  );
+}
