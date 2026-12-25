@@ -1,7 +1,20 @@
 const rawEnvUrl = (import.meta.env.VITE_API_URL as string | undefined)?.trim() || '';
-const isPlaceholderUrl = /your-backend-url\.onrender\.com/i.test(rawEnvUrl);
 
-export const API_URL = isPlaceholderUrl ? '' : rawEnvUrl.replace(/\/$/, '');
+function resolveApiUrl(raw: string): string {
+  if (!raw) return '';
+  if (/your-backend-url\.onrender\.com/i.test(raw)) return '';
+  if (!/^https?:\/\//i.test(raw)) return '';
+  try {
+    const parsed = new URL(raw);
+    if (/\.netlify\.app$/i.test(parsed.hostname)) return '';
+    if (typeof window !== 'undefined' && parsed.host === window.location.host) return '';
+    return raw.replace(/\/$/, '');
+  } catch {
+    return '';
+  }
+}
+
+export const API_URL = resolveApiUrl(rawEnvUrl);
 
 function resolveWsUrl(): string {
   if (API_URL) {
