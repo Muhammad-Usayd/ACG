@@ -334,21 +334,73 @@ export function attachMultiplayerWebSocket(server: {
   on: (event: 'upgrade', listener: (req: IncomingMessage, socket: Duplex, head: Buffer) => void) => void;
 }): void {
   const wss = new WebSocketServer({ noServer: true });
+  const aliveSockets = new WeakMap<WebSocket, boolean>();
+
+  wss.on('error', (err) => {
+    console.error('WebSocketServer error:', err);
+  });
+
+  const heartbeat = setInterval(() => {
+    for (const client of wss.clients) {
+      if (aliveSockets.get(client) === false) {
+        client.terminate();
+        continue;
+      }
+      aliveSockets.set(client, false);
+      if (client.readyState === WebSocket.OPEN) {
+        try {
+          client.ping();
+        } catch {
+          client.terminate();
+        }
+      }
+    }
+  }, 25_000);
+
+  wss.on('close', () => {
+    clearInterval(heartbeat);
+  });
 
   server.on('upgrade', (req, socket, head) => {
-    const url = req.url ?? '/';
-    const pathname = url.split('?')[0];
+    const rawUrl = req.url ?? '/';
+    const pathname = (rawUrl.split('?')[0] || '/').replace(/\/+$/, '') || '/';
     if (pathname !== '/ws') {
       return;
     }
 
-    wss.handleUpgrade(req, socket, head, (ws) => {
-      wss.emit('connection', ws, req);
+    socket.on('error', () => {
+      // Ignore aborted handshake socket errors so the Node process stays alive
     });
+
+    try {
+      wss.handleUpgrade(req, socket, head, (ws) => {
+        wss.emit('connection', ws, req);
+      });
+    } catch (err) {
+      console.error('WebSocket upgrade error:', err);
+      try {
+        socket.destroy();
+      } catch {
+        // ignore
+      }
+    }
   });
 
   wss.on('connection', (ws) => {
+    aliveSockets.set(ws, true);
+
+    ws.on('pong', () => {
+      aliveSockets.set(ws, true);
+    });
+
+    ws.on('error', (err) => {
+      console.error('WebSocket client error:', err.message);
+      leaveCurrentRoom(ws);
+      socketToMeta.delete(ws);
+    });
+
     ws.on('message', async (raw) => {
+      aliveSockets.set(ws, true);
       let msg: Record<string, unknown>;
       try {
         msg = JSON.parse(raw.toString()) as Record<string, unknown>;

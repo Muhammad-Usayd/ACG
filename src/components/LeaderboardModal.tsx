@@ -17,6 +17,7 @@ interface LeaderboardModalProps {
   authUser: AuthUser | null;
   selectedCar: CarSpecId;
   initialModeFilter?: string;
+  refreshKey?: number;
   onClose: () => void;
   onOpenAuth: () => void;
 }
@@ -32,6 +33,7 @@ export const LeaderboardModal: React.FC<LeaderboardModalProps> = ({
   authUser,
   selectedCar,
   initialModeFilter = 'all',
+  refreshKey = 0,
   onClose,
   onOpenAuth,
 }) => {
@@ -57,22 +59,35 @@ export const LeaderboardModal: React.FC<LeaderboardModalProps> = ({
           carFilter
         )}&mode=${encodeURIComponent(modeFilter)}`;
         const res = await fetch(url, { headers });
-        if (!res.ok) {
-          throw new Error('Failed to load leaderboard');
+        const rawText = await res.text();
+        let data: {
+          entries?: LeaderboardEntry[];
+          myEntry?: LeaderboardEntry | null;
+          totalPlayers?: number;
+          error?: string;
+        } = {};
+        if (rawText) {
+          try {
+            data = JSON.parse(rawText) as typeof data;
+          } catch {
+            // Non-JSON response handled below
+          }
         }
-        const data = (await res.json()) as {
-          entries: LeaderboardEntry[];
-          myEntry: LeaderboardEntry | null;
-          totalPlayers: number;
-        };
+        if (!res.ok || !Array.isArray(data.entries)) {
+          throw new Error(data.error || 'Failed to load leaderboard');
+        }
         if (!cancelled) {
           setEntries(data.entries);
-          setMyEntry(data.myEntry);
-          setTotalPlayers(data.totalPlayers);
+          setMyEntry(data.myEntry ?? null);
+          setTotalPlayers(Number(data.totalPlayers ?? data.entries.length));
         }
-      } catch {
+      } catch (err) {
         if (!cancelled) {
-          setError('Unable to reach leaderboard right now.');
+          setError(
+            err instanceof Error && err.message
+              ? err.message
+              : 'Unable to reach leaderboard right now.'
+          );
         }
       } finally {
         if (!cancelled) {
@@ -84,7 +99,7 @@ export const LeaderboardModal: React.FC<LeaderboardModalProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [carFilter, modeFilter, authToken]);
+  }, [carFilter, modeFilter, authToken, refreshKey]);
 
   const currentCarName = getCarSpec(selectedCar).name;
 

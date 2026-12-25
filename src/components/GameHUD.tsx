@@ -32,6 +32,7 @@ interface GameHUDProps {
   hapticsEnabled: boolean;
   authUser: AuthUser | null;
   scoreSaved: boolean;
+  scoreError?: string | null;
   lastSettlement: RunSettlementResult | null;
   raceFeed: RaceFeedItem[];
   isMuted: boolean;
@@ -44,6 +45,7 @@ interface GameHUDProps {
   onRestart: () => void;
   onMainMenu: () => void;
   onOpenLeaderboard: () => void;
+  onRetrySaveScore?: () => void;
   onOpenAuthForScore: () => void;
   onOpenHelp: () => void;
   onTouchInput: (partial: Partial<InputState>) => void;
@@ -57,6 +59,7 @@ export const GameHUD: React.FC<GameHUDProps> = ({
   hapticsEnabled,
   authUser,
   scoreSaved,
+  scoreError = null,
   lastSettlement,
   raceFeed,
   isMuted,
@@ -69,6 +72,7 @@ export const GameHUD: React.FC<GameHUDProps> = ({
   onRestart,
   onMainMenu,
   onOpenLeaderboard,
+  onRetrySaveScore,
   onOpenAuthForScore,
   onOpenHelp,
   onTouchInput,
@@ -610,18 +614,33 @@ export const GameHUD: React.FC<GameHUDProps> = ({
 
             {/* Global Leaderboard Submission Status */}
             {authUser ? (
-              <div className="flex items-center justify-between gap-3 px-3.5 py-2.5 bg-[#0c0e12] border border-white/10 text-xs">
-                <span className="text-[#cbd5e1]">
-                  {scoreSaved ? `Score recorded for @${authUser.username}` : 'Recording score...'}
+              <div className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5 bg-[#0c0e12] border border-white/10 text-xs">
+                <span className={scoreError ? 'text-[#fca5a5]' : 'text-[#cbd5e1]'}>
+                  {scoreSaved
+                    ? `Score recorded for @${authUser.username}`
+                    : scoreError
+                      ? scoreError
+                      : 'Recording score...'}
                 </span>
-                <button
-                  type="button"
-                  onClick={onOpenLeaderboard}
-                  className="text-[#f59e0b] hover:underline font-semibold flex items-center gap-1 cursor-pointer whitespace-nowrap"
-                >
-                  <Trophy className="w-3.5 h-3.5" />
-                  <span>View Board</span>
-                </button>
+                <div className="flex items-center gap-3">
+                  {!scoreSaved && scoreError && onRetrySaveScore && (
+                    <button
+                      type="button"
+                      onClick={onRetrySaveScore}
+                      className="text-[#e63946] hover:underline font-semibold cursor-pointer whitespace-nowrap"
+                    >
+                      Retry
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={onOpenLeaderboard}
+                    className="text-[#f59e0b] hover:underline font-semibold flex items-center gap-1 cursor-pointer whitespace-nowrap"
+                  >
+                    <Trophy className="w-3.5 h-3.5" />
+                    <span>View Board</span>
+                  </button>
+                </div>
               </div>
             ) : (
               <div className="flex items-center justify-between gap-3 px-3.5 py-2.5 bg-[#0c0e12] border border-white/10 text-xs">

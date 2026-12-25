@@ -67,17 +67,7 @@ export interface LeaderboardEntry {
   createdAt: number;
 }
 
-function createDbClient(): Client {
-  const tursoUrl = process.env.TURSO_DATABASE_URL?.trim();
-  const tursoAuthToken = process.env.TURSO_AUTH_TOKEN?.trim();
-
-  if (tursoUrl) {
-    return createClient({
-      url: tursoUrl,
-      authToken: tursoAuthToken || undefined,
-    });
-  }
-
+function createLocalDbClient(): Client {
   const dataDir = path.resolve(process.cwd(), 'data');
   if (!fs.existsSync(dataDir)) {
     fs.mkdirSync(dataDir, { recursive: true });
@@ -87,7 +77,24 @@ function createDbClient(): Client {
   });
 }
 
-const client = createDbClient();
+function createDbClient(): { client: Client; isRemote: boolean } {
+  const tursoUrl = process.env.TURSO_DATABASE_URL?.trim();
+  const tursoAuthToken = process.env.TURSO_AUTH_TOKEN?.trim();
+
+  if (tursoUrl) {
+    return {
+      client: createClient({
+        url: tursoUrl,
+        authToken: tursoAuthToken || undefined,
+      }),
+      isRemote: true,
+    };
+  }
+
+  return { client: createLocalDbClient(), isRemote: false };
+}
+
+let { client, isRemote: isRemoteDb } = createDbClient();
 
 const USER_SELECT_COLS = `
   id, username, username_lower, password_hash, avatar,
@@ -96,7 +103,7 @@ const USER_SELECT_COLS = `
   garage_json, created_at
 `;
 
-export async function initDb(): Promise<void> {
+async function runSchemaInit(): Promise<void> {
   await client.executeMultiple(`
     CREATE TABLE IF NOT EXISTS users (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -189,6 +196,44 @@ export async function initDb(): Promise<void> {
   await client.execute(
     'CREATE INDEX IF NOT EXISTS idx_scores_mode_car_score ON scores(game_mode, car_spec, score DESC)'
   );
+
+  // Deduplicate any pre-existing duplicate rows per (user_id, mode, game_mode),
+  // preserving the highest score (tie-breaking to the newest row).
+  await client.execute(`
+    DELETE FROM scores
+    WHERE id NOT IN (
+      SELECT id FROM (
+        SELECT id,
+               ROW_NUMBER() OVER (
+                 PARTITION BY user_id, mode, game_mode
+                 ORDER BY score DESC, id DESC
+               ) AS rn
+        FROM scores
+      )
+      WHERE rn = 1
+    )
+  `);
+
+  await client.execute(
+    'CREATE UNIQUE INDEX IF NOT EXISTS idx_scores_user_mode_unique ON scores(user_id, mode, game_mode)'
+  );
+}
+
+export async function initDb(): Promise<void> {
+  try {
+    await runSchemaInit();
+  } catch (err) {
+    if (!isRemoteDb) {
+      throw err;
+    }
+    console.warn(
+      'Remote Turso database unreachable during startup; falling back to local SQLite:',
+      err instanceof Error ? err.message : err
+    );
+    client = createLocalDbClient();
+    isRemoteDb = false;
+    await runSchemaInit();
+  }
 }
 
 function mapUserRow(row: Row): DbUser {
@@ -653,7 +698,7 @@ export async function insertScore(params: {
   gameMode: SoloGameMode;
   ghostCustomization?: CarCustomization;
   ghostSamples?: GhostSample[];
-}): Promise<number> {
+}): Promise<{ id: number; updated: boolean }> {
   let ghostJson: string | null = null;
   if (params.mode === 'solo' && params.ghostSamples && params.ghostSamples.length >= 4) {
     const cleanSamples = sanitizeGhostSamples(params.ghostSamples);
@@ -669,34 +714,96 @@ export async function insertScore(params: {
     }
   }
 
-  const result = await client.execute({
-    sql: `INSERT INTO scores (
-      user_id, username, car_spec, score, distance_km, sector,
-      peak_speed_kmh, near_misses, takedowns, mode, game_mode, ghost_json, created_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    args: [
-      params.userId,
-      params.username,
-      params.carSpec,
-      params.score,
-      params.distanceKm,
-      params.sector,
-      params.peakSpeedKmh,
-      params.nearMisses,
-      params.takedowns,
-      params.mode,
-      params.gameMode,
-      ghostJson,
-      Date.now(),
-    ],
-  });
+  const now = Date.now();
+  const tx = await client.transaction('write');
+  try {
+    const existingRes = await tx.execute({
+      sql: `SELECT id, score
+            FROM scores
+            WHERE user_id = ? AND mode = ? AND game_mode = ?
+            ORDER BY score DESC, id DESC`,
+      args: [params.userId, params.mode, params.gameMode],
+    });
 
-  await client.execute({
-    sql: 'UPDATE users SET best_score = MAX(best_score, ?) WHERE id = ?',
-    args: [params.score, params.userId],
-  });
+    let rowId: number;
+    let updated = false;
 
-  return Number(result.lastInsertRowid);
+    if (existingRes.rows.length === 0) {
+      const result = await tx.execute({
+        sql: `INSERT INTO scores (
+          user_id, username, car_spec, score, distance_km, sector,
+          peak_speed_kmh, near_misses, takedowns, mode, game_mode, ghost_json, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        args: [
+          params.userId,
+          params.username,
+          params.carSpec,
+          params.score,
+          params.distanceKm,
+          params.sector,
+          params.peakSpeedKmh,
+          params.nearMisses,
+          params.takedowns,
+          params.mode,
+          params.gameMode,
+          ghostJson,
+          now,
+        ],
+      });
+      rowId = Number(result.lastInsertRowid);
+      updated = true;
+    } else {
+      const bestRow = existingRes.rows[0];
+      rowId = Number(bestRow.id);
+      const existingScore = Number(bestRow.score);
+
+      // Remove any stray duplicate rows if present
+      if (existingRes.rows.length > 1) {
+        await tx.execute({
+          sql: 'DELETE FROM scores WHERE user_id = ? AND mode = ? AND game_mode = ? AND id != ?',
+          args: [params.userId, params.mode, params.gameMode, rowId],
+        });
+      }
+
+      if (params.score > existingScore) {
+        await tx.execute({
+          sql: `UPDATE scores
+                SET username = ?, car_spec = ?, score = ?, distance_km = ?, sector = ?,
+                    peak_speed_kmh = ?, near_misses = ?, takedowns = ?, ghost_json = ?, created_at = ?
+                WHERE id = ?`,
+          args: [
+            params.username,
+            params.carSpec,
+            params.score,
+            params.distanceKm,
+            params.sector,
+            params.peakSpeedKmh,
+            params.nearMisses,
+            params.takedowns,
+            ghostJson,
+            now,
+            rowId,
+          ],
+        });
+        updated = true;
+      }
+    }
+
+    await tx.execute({
+      sql: 'UPDATE users SET best_score = MAX(best_score, ?) WHERE id = ?',
+      args: [params.score, params.userId],
+    });
+
+    await tx.commit();
+    return { id: rowId, updated };
+  } catch (err) {
+    try {
+      await tx.rollback();
+    } catch {
+      // ignore rollback error
+    }
+    throw err;
+  }
 }
 
 export async function getLeaderboardData(
@@ -711,7 +818,7 @@ export async function getLeaderboardData(
   if (modeFilter === 'multiplayer') {
     conditions.push("mode = 'multiplayer'");
   } else if (VALID_GAME_MODES.has(modeFilter as SoloGameMode)) {
-    conditions.push('game_mode = ?');
+    conditions.push("mode = 'solo' AND game_mode = ?");
     args.push(modeFilter);
   }
 
@@ -734,7 +841,7 @@ export async function getLeaderboardData(
       SELECT
         user_id, username, car_spec, score, distance_km, sector,
         peak_speed_kmh, near_misses, takedowns, mode, game_mode, created_at,
-        ROW_NUMBER() OVER (PARTITION BY user_id ORDER BY score DESC, id ASC) AS rn
+        ROW_NUMBER() OVER (PARTITION BY user_id ORDER BY score DESC, id DESC) AS rn
       FROM scores
       ${whereClause}
     )
@@ -744,7 +851,7 @@ export async function getLeaderboardData(
     FROM ranked r
     LEFT JOIN users u ON u.id = r.user_id
     WHERE r.rn = 1
-    ORDER BY r.score DESC, r.created_at ASC
+    ORDER BY r.score DESC, r.created_at DESC
   `;
 
   const result = await client.execute({ sql: baseQuery, args });
@@ -789,12 +896,12 @@ export async function getTopGhostReplay(
       ? `SELECT username, car_spec, score, game_mode, ghost_json
          FROM scores
          WHERE mode = 'solo' AND game_mode = ? AND car_spec = ? AND ghost_json IS NOT NULL
-         ORDER BY score DESC, id ASC
+         ORDER BY score DESC, id DESC
          LIMIT 1`
       : `SELECT username, car_spec, score, game_mode, ghost_json
          FROM scores
          WHERE mode = 'solo' AND game_mode = ? AND ghost_json IS NOT NULL
-         ORDER BY score DESC, id ASC
+         ORDER BY score DESC, id DESC
          LIMIT 1`;
     const args: InValue[] = filterByCar && carSpec ? [gameMode, carSpec] : [gameMode];
     const res = await client.execute({ sql, args });

@@ -81,9 +81,17 @@ export const AuthModal: React.FC<AuthModalProps> = ({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
       });
-      const data = (await res.json()) as { token?: string; user?: AuthUser; error?: string };
+      const rawText = await res.text();
+      let data: { token?: string; user?: AuthUser; error?: string } = {};
+      if (rawText) {
+        try {
+          data = JSON.parse(rawText) as typeof data;
+        } catch {
+          // Non-JSON error response (e.g. proxy 502 HTML)
+        }
+      }
       if (!res.ok || !data.token || !data.user) {
-        setError(data.error ?? 'Could not sign in. Please try again.');
+        setError(data.error ?? `Could not sign in (HTTP ${res.status}). Please try again.`);
         return;
       }
       onAuthenticated(data.token, data.user);

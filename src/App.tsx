@@ -304,6 +304,7 @@ export default function App() {
   const authUserRef = useRef<AuthUser | null>(null);
   authTokenRef.current = authToken;
   authUserRef.current = authUser;
+  const authUserId = authUser?.id ?? null;
 
   // Derived Career & Garage State (Cloud if signed in, Guest localStorage otherwise)
   const activeUpgradesMap = authUser?.garage?.upgrades ?? guestUpgrades;
@@ -344,6 +345,8 @@ export default function App() {
   const [lastRunSummary, setLastRunSummary] = useState<RunSummary | null>(null);
   const [lastSettlement, setLastSettlement] = useState<RunSettlementResult | null>(null);
   const [scoreSaved, setScoreSaved] = useState(false);
+  const [scoreError, setScoreError] = useState<string | null>(null);
+  const [scoreSaveVersion, setScoreSaveVersion] = useState(0);
 
   // Multiplayer WebSocket state
   const [wsConnected, setWsConnected] = useState(false);
@@ -357,6 +360,8 @@ export default function App() {
     const code = params.get('room');
     return code ? code.trim().toUpperCase() : null;
   });
+  const pendingInviteCodeRef = useRef<string | null>(pendingInviteCode);
+  pendingInviteCodeRef.current = pendingInviteCode;
 
   const selectedCarRef = useRef<CarSpecId>(selectedCar);
   selectedCarRef.current = selectedCar;
@@ -391,7 +396,7 @@ export default function App() {
 
   // Debounced cloud garage cosmetic sync when authenticated
   useEffect(() => {
-    if (!authToken || !authUser) return;
+    if (!authToken || !authUserId) return;
     if (skipNextCloudSyncRef.current) {
       skipNextCloudSyncRef.current = false;
       return;
@@ -404,10 +409,12 @@ export default function App() {
           Authorization: `Bearer ${authToken}`,
         },
         body: JSON.stringify({ selectedCar, customizations }),
-      }).catch(() => {});
+      }).catch((err) => {
+        console.warn('Garage sync failed:', err);
+      });
     }, 450);
     return () => window.clearTimeout(timer);
-  }, [authToken, authUser, selectedCar, customizations]);
+  }, [authToken, authUserId, selectedCar, customizations]);
 
   const fetchGhostForCurrentSetup = useCallback(async (mode: SoloGameMode, carId: CarSpecId) => {
     setGhostLoading(true);
@@ -460,28 +467,33 @@ export default function App() {
           isMultiplayer: summary.isMultiplayer,
         }),
       });
-      if (res.ok) {
-        const settled = (await res.json()) as RunSettlementResult;
-        setLastSettlement(settled);
-        setAuthUser((prev) =>
-          prev
-            ? {
-                ...prev,
-                credits: settled.stats.credits,
-                careerXp: settled.stats.careerXp,
-                stats: settled.stats,
-                missions: settled.missions,
-              }
-            : prev
-        );
+      if (!res.ok) {
+        console.warn('Run settlement failed with status', res.status);
+        return;
       }
-    } catch {
-      // ignore network glitches
+      const rawText = await res.text();
+      if (!rawText) return;
+      const settled = JSON.parse(rawText) as RunSettlementResult;
+      setLastSettlement(settled);
+      setAuthUser((prev) =>
+        prev
+          ? {
+              ...prev,
+              credits: settled.stats.credits,
+              careerXp: settled.stats.careerXp,
+              stats: settled.stats,
+              missions: settled.missions,
+            }
+          : prev
+      );
+    } catch (err) {
+      console.warn('Run settlement error:', err);
     }
   }, []);
 
   const submitScoreToServer = useCallback(
     async (token: string, summary: RunSummary) => {
+      setScoreError(null);
       try {
         const res = await fetch(`${API_URL}/api/leaderboard`, {
           method: 'POST',
@@ -503,14 +515,25 @@ export default function App() {
             ghostSamples: summary.ghostSamples,
           }),
         });
-        if (res.ok) {
-          setScoreSaved(true);
-          if (ghostEnabledRef.current && !summary.isMultiplayer) {
-            void fetchGhostForCurrentSetup(summary.gameMode, summary.carSpec);
+        if (!res.ok) {
+          let message = `Could not save score (HTTP ${res.status}).`;
+          try {
+            const errBody = (await res.json()) as { error?: string };
+            if (errBody?.error) message = errBody.error;
+          } catch {
+            // Non-JSON error response
           }
+          setScoreError(message);
+          return;
+        }
+        setScoreSaved(true);
+        setScoreError(null);
+        setScoreSaveVersion((v) => v + 1);
+        if (ghostEnabledRef.current && !summary.isMultiplayer) {
+          void fetchGhostForCurrentSetup(summary.gameMode, summary.carSpec);
         }
       } catch {
-        // ignore network glitches
+        setScoreError('Unable to reach leaderboard server.');
       }
     },
     [fetchGhostForCurrentSetup]
@@ -534,8 +557,8 @@ export default function App() {
   }, []);
 
   // Sync mobile mode, auto-accelerate, and haptics to engine
+  // (Keep the player's manual Auto-Gas toggle intact across window resizes/rotations.)
   useEffect(() => {
-    setAutoAccelerate(isMobileMode);
     engineRef.current?.setMobileMode(isMobileMode);
   }, [isMobileMode]);
 
@@ -603,10 +626,13 @@ export default function App() {
         onRunEnd: (summary) => {
           setLastRunSummary(summary);
           setScoreSaved(false);
+          setScoreError(null);
           const token = authTokenRef.current;
           if (token) {
-            void settleRunOnServer(token, summary);
-            void submitScoreToServer(token, summary);
+            void (async () => {
+              await settleRunOnServer(token, summary);
+              await submitScoreToServer(token, summary);
+            })();
           } else {
             setGuestCareer((prev) => {
               const { next, settlement } = settleGuestRunState(prev, summary);
@@ -716,7 +742,7 @@ export default function App() {
 
   // WebSocket Multiplayer Connection when authenticated
   useEffect(() => {
-    if (!authToken || !authUser) {
+    if (!authToken || !authUserId) {
       if (wsRef.current) {
         wsRef.current.close();
         wsRef.current = null;
@@ -729,115 +755,165 @@ export default function App() {
     }
 
     let closedByEffect = false;
-    const ws = new WebSocket(WS_URL);
-    wsRef.current = ws;
+    let retryAttempt = 0;
+    let reconnectTimer: number | null = null;
+    let activeSocket: WebSocket | null = null;
+    const maxRetries = 5;
 
-    ws.onopen = () => {
-      ws.send(JSON.stringify({ type: 'auth', token: authToken }));
-    };
+    const connect = () => {
+      if (closedByEffect) return;
 
-    ws.onmessage = (event) => {
-      let msg: Record<string, unknown>;
+      let ws: WebSocket;
       try {
-        msg = JSON.parse(String(event.data)) as Record<string, unknown>;
+        ws = new WebSocket(WS_URL);
       } catch {
+        setWsConnected(false);
+        setWsError('Unable to open multiplayer connection.');
         return;
       }
 
-      const type = String(msg.type || '');
-      if (type === 'auth:ok') {
-        setWsConnected(true);
-        setWsError(null);
-        if (pendingInviteCode) {
-          ws.send(
-            JSON.stringify({
-              type: 'room:join',
-              code: pendingInviteCode,
-              carSpec: selectedCarRef.current,
-              customization: activeCustomRef.current,
-              upgrades: activeUpgradesRef.current,
-            })
-          );
-          setPendingInviteCode(null);
-          window.history.replaceState({}, '', window.location.pathname);
-          setShowMultiplayer(true);
+      activeSocket = ws;
+      wsRef.current = ws;
+
+      ws.onopen = () => {
+        if (closedByEffect) {
+          ws.close();
+          return;
         }
-      } else if (type === 'auth:error' || type === 'room:error' || type === 'error') {
-        setWsError(String(msg.message || 'Multiplayer error.'));
-      } else if (type === 'room:update') {
-        const nextRoom = msg.room as RoomSnapshot;
-        setRoom(nextRoom);
-        setStandings(null);
-        setWsError(null);
-        if (nextRoom.feed) {
-          setRaceFeed(nextRoom.feed);
+        ws.send(JSON.stringify({ type: 'auth', token: authToken }));
+      };
+
+      ws.onmessage = (event) => {
+        let msg: Record<string, unknown>;
+        try {
+          msg = JSON.parse(String(event.data)) as Record<string, unknown>;
+        } catch {
+          return;
         }
-        if (nextRoom.status === 'LOBBY') {
-          if (engineRef.current && engineRef.current.getStatus() !== 'TITLE') {
-            engineRef.current.returnToTitle();
+
+        const type = String(msg.type || '');
+        if (type === 'auth:ok') {
+          retryAttempt = 0;
+          setWsConnected(true);
+          setWsError(null);
+          const inviteCode = pendingInviteCodeRef.current;
+          if (inviteCode) {
+            ws.send(
+              JSON.stringify({
+                type: 'room:join',
+                code: inviteCode,
+                carSpec: selectedCarRef.current,
+                customization: activeCustomRef.current,
+                upgrades: activeUpgradesRef.current,
+              })
+            );
+            pendingInviteCodeRef.current = null;
+            setPendingInviteCode(null);
+            window.history.replaceState({}, '', window.location.pathname);
+            setShowMultiplayer(true);
           }
+        } else if (type === 'auth:error') {
+          setWsConnected(false);
+          setWsError(String(msg.message || 'Multiplayer authentication failed.'));
+        } else if (type === 'room:error' || type === 'error') {
+          setWsError(String(msg.message || 'Multiplayer error.'));
+        } else if (type === 'room:update') {
+          const nextRoom = msg.room as RoomSnapshot;
+          setRoom(nextRoom);
+          setStandings(null);
+          setWsError(null);
+          if (nextRoom.feed) {
+            setRaceFeed(nextRoom.feed);
+          }
+          if (nextRoom.status === 'LOBBY') {
+            if (engineRef.current && engineRef.current.getStatus() !== 'TITLE') {
+              engineRef.current.returnToTitle();
+            }
+            setShowMultiplayer(true);
+          }
+        } else if (type === 'room:countdown') {
+          setRoom(msg.room as RoomSnapshot);
+          audioRef.current?.unlock();
+          audioRef.current?.playUiTick();
+        } else if (type === 'room:race_start') {
+          const activeRoom = msg.room as RoomSnapshot;
+          setRoom(activeRoom);
+          setStandings(null);
+          setRaceFeed(activeRoom.feed ?? []);
+          setLastSettlement(null);
+          setShowMultiplayer(false);
+          const me = activeRoom.players.find((p) => p.userId === authUserRef.current?.id);
+          const carToUse = me?.carSpec ?? selectedCarRef.current;
+          const customToUse = me?.customization ?? activeCustomRef.current;
+          const upgradesToUse = me?.upgrades ?? activeUpgradesRef.current;
+          const startOffset = me?.xOffset ?? 0;
+          engineRef.current?.startMultiplayerRace(
+            carToUse,
+            activeRoom.trackSeed,
+            authUserRef.current?.id ?? 0,
+            startOffset,
+            activeRoom.players,
+            customToUse,
+            upgradesToUse,
+            activeRoom.gameMode
+          );
+        } else if (type === 'room:telemetry') {
+          const players = msg.players as RoomSnapshot['players'];
+          engineRef.current?.updateRemoteRacers(players);
+        } else if (type === 'room:feed') {
+          const item = msg.item as RaceFeedItem | undefined;
+          if (item) {
+            setRaceFeed((prev) => [item, ...prev].slice(0, 5));
+          }
+        } else if (type === 'room:finished') {
+          const finishedRoom = msg.room as RoomSnapshot;
+          const finalStandings = msg.standings as MultiplayerStanding[];
+          setRoom(finishedRoom);
+          setStandings(finalStandings);
+          engineRef.current?.concludeMultiplayerRace();
           setShowMultiplayer(true);
+        } else if (type === 'room:left') {
+          setRoom(null);
+          setStandings(null);
+          setRaceFeed([]);
         }
-      } else if (type === 'room:countdown') {
-        setRoom(msg.room as RoomSnapshot);
-        audioRef.current?.unlock();
-        audioRef.current?.playUiTick();
-      } else if (type === 'room:race_start') {
-        const activeRoom = msg.room as RoomSnapshot;
-        setRoom(activeRoom);
-        setStandings(null);
-        setRaceFeed(activeRoom.feed ?? []);
-        setLastSettlement(null);
-        setShowMultiplayer(false);
-        const me = activeRoom.players.find((p) => p.userId === authUserRef.current?.id);
-        const carToUse = me?.carSpec ?? selectedCarRef.current;
-        const customToUse = me?.customization ?? activeCustomRef.current;
-        const upgradesToUse = me?.upgrades ?? activeUpgradesRef.current;
-        const startOffset = me?.xOffset ?? 0;
-        engineRef.current?.startMultiplayerRace(
-          carToUse,
-          activeRoom.trackSeed,
-          authUserRef.current?.id ?? 0,
-          startOffset,
-          activeRoom.players,
-          customToUse,
-          upgradesToUse,
-          activeRoom.gameMode
-        );
-      } else if (type === 'room:telemetry') {
-        const players = msg.players as RoomSnapshot['players'];
-        engineRef.current?.updateRemoteRacers(players);
-      } else if (type === 'room:feed') {
-        const item = msg.item as RaceFeedItem | undefined;
-        if (item) {
-          setRaceFeed((prev) => [item, ...prev].slice(0, 5));
+      };
+
+      ws.onerror = () => {
+        if (!closedByEffect) {
+          setWsConnected(false);
         }
-      } else if (type === 'room:finished') {
-        const finishedRoom = msg.room as RoomSnapshot;
-        const finalStandings = msg.standings as MultiplayerStanding[];
-        setRoom(finishedRoom);
-        setStandings(finalStandings);
-        engineRef.current?.concludeMultiplayerRace();
-        setShowMultiplayer(true);
-      } else if (type === 'room:left') {
-        setRoom(null);
-        setStandings(null);
-        setRaceFeed([]);
-      }
+      };
+
+      ws.onclose = () => {
+        if (closedByEffect) return;
+        setWsConnected(false);
+        if (wsRef.current === ws) {
+          wsRef.current = null;
+        }
+        if (retryAttempt < maxRetries) {
+          const delayMs = Math.min(8000, 1000 * Math.pow(2, retryAttempt));
+          retryAttempt += 1;
+          reconnectTimer = window.setTimeout(connect, delayMs);
+        } else {
+          setWsError('Could not connect to multiplayer server. Please try again later.');
+        }
+      };
     };
 
-    ws.onclose = () => {
-      if (!closedByEffect) {
-        setWsConnected(false);
-      }
-    };
+    connect();
 
     return () => {
       closedByEffect = true;
-      ws.close();
+      if (reconnectTimer !== null) {
+        window.clearTimeout(reconnectTimer);
+      }
+      if (activeSocket) {
+        activeSocket.close();
+      }
       wsRef.current = null;
     };
-  }, [authToken, authUser, pendingInviteCode]);
+  }, [authToken, authUserId]);
 
   const sendWs = useCallback((payload: unknown) => {
     const ws = wsRef.current;
@@ -903,13 +979,21 @@ export default function App() {
             },
             body: JSON.stringify({ carSpec: carId, upgradeKey: key }),
           });
-          const data = (await res.json()) as {
+          const rawText = await res.text();
+          let data: {
             credits?: number;
             garage?: CloudGarageState;
             error?: string;
-          };
+          } = {};
+          if (rawText) {
+            try {
+              data = JSON.parse(rawText) as typeof data;
+            } catch {
+              // Non-JSON error response
+            }
+          }
           if (!res.ok || !data.garage) {
-            setUpgradeError(data.error ?? 'Could not purchase upgrade.');
+            setUpgradeError(data.error ?? `Could not purchase upgrade (HTTP ${res.status}).`);
             return;
           }
           setAuthUser((prev) =>
@@ -990,6 +1074,7 @@ export default function App() {
     setLastRunSummary(null);
     setLastSettlement(null);
     setScoreSaved(false);
+    setScoreError(null);
     engineRef.current?.setGhostState(ghostEnabled, ghostReplay);
     engineRef.current?.startNewGame(selectedCar, activeCustom, soloMode, activeUpgrades);
   }, [selectedCar, activeCustom, soloMode, activeUpgrades, ghostEnabled, ghostReplay]);
@@ -1025,8 +1110,10 @@ export default function App() {
       }
 
       if (postAuthIntent === 'save_score' && lastRunSummary) {
-        void settleRunOnServer(token, lastRunSummary);
-        void submitScoreToServer(token, lastRunSummary);
+        void (async () => {
+          await settleRunOnServer(token, lastRunSummary);
+          await submitScoreToServer(token, lastRunSummary);
+        })();
       } else if (postAuthIntent === 'multiplayer') {
         setShowMultiplayer(true);
       } else if (postAuthIntent === 'leaderboard') {
@@ -1040,11 +1127,21 @@ export default function App() {
   const handleSignOut = useCallback(() => {
     setAuthToken(null);
     setAuthUser(null);
+    setWsError(null);
     setRoom(null);
     setStandings(null);
     setRaceFeed([]);
+    setScoreSaved(false);
+    setScoreError(null);
+    setLastSettlement(null);
     setShowMultiplayer(false);
   }, []);
+
+  const handleRetrySaveScore = useCallback(() => {
+    if (authToken && lastRunSummary && !scoreSaved) {
+      void submitScoreToServer(authToken, lastRunSummary);
+    }
+  }, [authToken, lastRunSummary, scoreSaved, submitScoreToServer]);
 
   const handleQuickMatch = useCallback(
     (mode: SoloGameMode) => {
@@ -1401,6 +1498,7 @@ export default function App() {
         hapticsEnabled={hapticsEnabled}
         authUser={authUser}
         scoreSaved={scoreSaved}
+        scoreError={scoreError}
         lastSettlement={lastSettlement}
         raceFeed={raceFeed}
         isMuted={isMuted}
@@ -1413,6 +1511,7 @@ export default function App() {
         onRestart={handleStartSolo}
         onMainMenu={handleMainMenu}
         onOpenLeaderboard={() => setShowLeaderboard(true)}
+        onRetrySaveScore={handleRetrySaveScore}
         onOpenAuthForScore={() => {
           setAuthContextMsg('Sign in or create an account to save this run to the global leaderboard.');
           setPostAuthIntent('save_score');
@@ -1501,6 +1600,7 @@ export default function App() {
           authUser={authUser}
           selectedCar={selectedCar}
           initialModeFilter={hud.status === 'GAME_OVER' ? soloMode : 'all'}
+          refreshKey={scoreSaveVersion}
           onClose={() => setShowLeaderboard(false)}
           onOpenAuth={() => {
             setShowLeaderboard(false);

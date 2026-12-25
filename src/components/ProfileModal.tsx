@@ -91,9 +91,17 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
         body: JSON.stringify(payload),
       });
 
-      const data = (await res.json()) as { token?: string; user?: AuthUser; error?: string };
+      const rawText = await res.text();
+      let data: { token?: string; user?: AuthUser; error?: string } = {};
+      if (rawText) {
+        try {
+          data = JSON.parse(rawText) as typeof data;
+        } catch {
+          // Non-JSON error response (e.g. proxy 502 HTML)
+        }
+      }
       if (!res.ok || !data.token || !data.user) {
-        setError(data.error ?? 'Could not update profile.');
+        setError(data.error ?? `Could not update profile (HTTP ${res.status}).`);
         return;
       }
 

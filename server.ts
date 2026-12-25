@@ -1,4 +1,4 @@
-import 'dotenv/config';
+import './server/env.ts';
 import cors from 'cors';
 import express from 'express';
 import http from 'http';
@@ -40,7 +40,10 @@ import {
 } from './src/game/progression.ts';
 import { CAR_CLASSES, CarCustomization, VALID_CAR_IDS } from './src/game/vehicles.ts';
 
-const PORT = Number(process.env.PORT || 3000);
+const isProduction = process.env.NODE_ENV === 'production';
+const PORT = isProduction
+  ? Number(process.env.PORT || 3000)
+  : Number(process.env.DEFAULT_APP_PORT || 3000);
 const VALID_CLASS_FILTERS = new Set(CAR_CLASSES.map((c) => `class:${c.id}`));
 const VALID_MODE_FILTERS = new Set(['all', 'classic', 'blitz', 'endless', 'hardcore', 'multiplayer']);
 const DEFAULT_ALLOWED_ORIGIN = 'https://usaydzwebgame.netlify.app';
@@ -497,7 +500,7 @@ async function startServer(): Promise<void> {
         ghostSamples = sanitizeGhostSamples(req.body.ghostSamples);
       }
 
-      const id = await insertScore({
+      const { id, updated } = await insertScore({
         userId: dbUser.id,
         username: dbUser.username,
         carSpec,
@@ -513,8 +516,9 @@ async function startServer(): Promise<void> {
         ghostSamples,
       });
 
-      const board = await getLeaderboardData('all', gameMode, dbUser.id, 25);
-      res.status(201).json({ id, myRank: board.myEntry?.rank ?? null });
+      const rankMode = mode === 'multiplayer' ? 'multiplayer' : gameMode;
+      const board = await getLeaderboardData('all', rankMode, dbUser.id, 25);
+      res.status(201).json({ id, updated, myRank: board.myEntry?.rank ?? null });
     } catch (err) {
       console.error('Leaderboard submit error:', err);
       res.status(500).json({ error: 'Unable to save score right now.' });

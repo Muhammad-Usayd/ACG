@@ -1,6 +1,7 @@
-const rawApiUrl = (import.meta.env.VITE_API_URL as string | undefined)?.trim() || '';
+const rawEnvUrl = (import.meta.env.VITE_API_URL as string | undefined)?.trim() || '';
+const isPlaceholderUrl = /your-backend-url\.onrender\.com/i.test(rawEnvUrl);
 
-export const API_URL = rawApiUrl.replace(/\/$/, '');
+export const API_URL = isPlaceholderUrl ? '' : rawEnvUrl.replace(/\/$/, '');
 
 function resolveWsUrl(): string {
   if (API_URL) {
