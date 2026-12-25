@@ -367,19 +367,19 @@ async function startServer(): Promise<void> {
       if (
         !Number.isFinite(score) ||
         score < 0 ||
-        score > 5_000_000 ||
+        score > 50_000_000 ||
         !Number.isFinite(distanceKm) ||
         distanceKm < 0 ||
-        distanceKm > 500 ||
+        distanceKm > 5000 ||
         !Number.isFinite(nearMisses) ||
         nearMisses < 0 ||
-        nearMisses > 10000 ||
+        nearMisses > 100_000 ||
         !Number.isFinite(takedowns) ||
         takedowns < 0 ||
-        takedowns > 10000 ||
+        takedowns > 100_000 ||
         !Number.isFinite(bossesDefeated) ||
         bossesDefeated < 0 ||
-        bossesDefeated > 200
+        bossesDefeated > 2000
       ) {
         res.status(400).json({ error: 'Invalid run telemetry.' });
         return;
@@ -471,27 +471,16 @@ async function startServer(): Promise<void> {
         ? (rawGameMode as SoloGameMode)
         : 'classic';
 
-      if (
-        !Number.isFinite(score) ||
-        score < 0 ||
-        score > 5_000_000 ||
-        !Number.isFinite(distanceKm) ||
-        distanceKm < 0 ||
-        distanceKm > 500 ||
-        !Number.isFinite(sector) ||
-        sector < 1 ||
-        sector > 100 ||
-        !Number.isFinite(peakSpeedKmh) ||
-        peakSpeedKmh < 0 ||
-        peakSpeedKmh > 450 ||
-        !Number.isFinite(nearMisses) ||
-        nearMisses < 0 ||
-        nearMisses > 10000 ||
-        !Number.isFinite(takedowns) ||
-        takedowns < 0 ||
-        takedowns > 10000
-      ) {
-        res.status(400).json({ error: 'Invalid score submission payload.' });
+      let invalidField: string | null = null;
+      if (!Number.isFinite(score) || score < 0 || score > 50_000_000) invalidField = 'score';
+      else if (!Number.isFinite(distanceKm) || distanceKm < 0 || distanceKm > 5000) invalidField = 'distance';
+      else if (!Number.isFinite(sector) || sector < 1 || sector > 1000) invalidField = 'sector';
+      else if (!Number.isFinite(peakSpeedKmh) || peakSpeedKmh < 0 || peakSpeedKmh > 2000) invalidField = 'peak speed';
+      else if (!Number.isFinite(nearMisses) || nearMisses < 0 || nearMisses > 100_000) invalidField = 'near misses';
+      else if (!Number.isFinite(takedowns) || takedowns < 0 || takedowns > 100_000) invalidField = 'takedowns';
+
+      if (invalidField) {
+        res.status(400).json({ error: `Invalid score submission payload (${invalidField}).` });
         return;
       }
 

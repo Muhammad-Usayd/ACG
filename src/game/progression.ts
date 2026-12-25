@@ -359,8 +359,8 @@ export function sanitizeGhostSamples(raw: unknown): GhostSample[] {
     const x = Number(obj.x);
     if (!Number.isFinite(t) || !Number.isFinite(d) || !Number.isFinite(x)) continue;
     cleaned.push({
-      t: Number(Math.max(0, Math.min(3600, t)).toFixed(2)),
-      d: Number(Math.max(0, Math.min(500, d)).toFixed(4)),
+      t: Number(Math.max(0, Math.min(36000, t)).toFixed(2)),
+      d: Number(Math.max(0, Math.min(5000, d)).toFixed(4)),
       x: Number(Math.max(-1.1, Math.min(1.1, x)).toFixed(3)),
       n: obj.n ? true : undefined,
     });

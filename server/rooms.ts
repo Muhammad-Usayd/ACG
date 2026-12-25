@@ -743,15 +743,15 @@ export function attachMultiplayerWebSocket(server: {
           typeof v === 'number' && Number.isFinite(v) ? Math.max(min, Math.min(max, v)) : fallback;
 
         player.xOffset = num(msg.xOffset, player.xOffset, -1.2, 1.2);
-        player.distanceKm = num(msg.distanceKm, player.distanceKm, 0, 500);
-        player.speedKmh = num(msg.speedKmh, player.speedKmh, 0, 450);
-        player.score = num(msg.score, player.score, 0, 5_000_000);
+        player.distanceKm = num(msg.distanceKm, player.distanceKm, 0, 5000);
+        player.speedKmh = num(msg.speedKmh, player.speedKmh, 0, 2000);
+        player.score = num(msg.score, player.score, 0, 50_000_000);
         player.armor = Math.round(num(msg.armor, player.armor, 0, 10));
         player.isNitroActive = Boolean(msg.isNitroActive);
-        player.nearMissCount = Math.round(num(msg.nearMissCount, player.nearMissCount, 0, 10000));
-        player.takedowns = Math.round(num(msg.takedowns, player.takedowns, 0, 10000));
-        player.peakSpeedKmh = Math.round(num(msg.peakSpeedKmh, player.peakSpeedKmh, 0, 450));
-        player.sector = Math.round(num(msg.sector, player.sector, 1, 100));
+        player.nearMissCount = Math.round(num(msg.nearMissCount, player.nearMissCount, 0, 100_000));
+        player.takedowns = Math.round(num(msg.takedowns, player.takedowns, 0, 100_000));
+        player.peakSpeedKmh = Math.round(num(msg.peakSpeedKmh, player.peakSpeedKmh, 0, 2000));
+        player.sector = Math.round(num(msg.sector, player.sector, 1, 1000));
 
         if (msg.finished === true) {
           player.finished = true;
