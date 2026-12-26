@@ -3,7 +3,6 @@ import cors from 'cors';
 import express from 'express';
 import http from 'http';
 import path from 'path';
-import { createServer as createViteServer } from 'vite';
 import {
   AuthenticatedRequest,
   clearSessionCookie,
@@ -49,9 +48,9 @@ import {
 import { CAR_CLASSES, CarCustomization, VALID_CAR_IDS } from './src/game/vehicles.ts';
 
 const isProduction = process.env.NODE_ENV === 'production';
-const PORT = isProduction
-  ? Number(process.env.PORT || 3000)
-  : Number(process.env.DEFAULT_APP_PORT || 3000);
+const rawPort = isProduction ? process.env.PORT : process.env.DEFAULT_APP_PORT;
+const parsedPort = Number(rawPort || 3000);
+const PORT = Number.isFinite(parsedPort) && parsedPort > 0 ? parsedPort : 3000;
 const VALID_CLASS_FILTERS = new Set(CAR_CLASSES.map((c) => `class:${c.id}`));
 const VALID_MODE_FILTERS = new Set(['all', 'classic', 'blitz', 'endless', 'hardcore', 'multiplayer']);
 const DEFAULT_ALLOWED_ORIGIN = 'https://usaydzwebgame.netlify.app';
@@ -73,13 +72,29 @@ function buildAllowedOrigins(): Set<string> {
 }
 
 async function startServer(): Promise<void> {
-  await initDb();
-
   const app = express();
+  app.set('trust proxy', 1);
+
   const allowedOrigins = buildAllowedOrigins();
   const isDev = process.env.NODE_ENV !== 'production';
 
-  app.use(
+  app.use((req, res, next) => {
+    const originHeader = req.headers.origin;
+    const isSameHost = (() => {
+      if (typeof originHeader !== 'string' || !originHeader) return false;
+      const forwardedHost = req.headers['x-forwarded-host'];
+      const rawHost =
+        typeof forwardedHost === 'string' && forwardedHost.trim().length > 0
+          ? forwardedHost.split(',')[0].trim()
+          : req.headers.host || '';
+      if (!rawHost) return false;
+      try {
+        return new URL(originHeader).host.toLowerCase() === rawHost.toLowerCase();
+      } catch {
+        return false;
+      }
+    })();
+
     cors({
       origin(origin, callback) {
         if (!origin) {
@@ -87,7 +102,11 @@ async function startServer(): Promise<void> {
           return;
         }
         const normalized = origin.replace(/\/$/, '');
-        if (allowedOrigins.has(normalized) || (isDev && LOCALHOST_ORIGIN_RE.test(normalized))) {
+        if (
+          isSameHost ||
+          allowedOrigins.has(normalized) ||
+          (isDev && LOCALHOST_ORIGIN_RE.test(normalized))
+        ) {
           callback(null, true);
           return;
         }
@@ -96,8 +115,37 @@ async function startServer(): Promise<void> {
       credentials: true,
       methods: ['GET', 'POST', 'OPTIONS'],
       allowedHeaders: ['Content-Type', 'Authorization', 'X-Requested-With'],
+    })(req, res, next);
+  });
+
+  // Start DB initialization immediately without blocking port binding / health checks
+  let dbReady = false;
+  let dbError: string | null = null;
+  const dbReadyPromise = initDb()
+    .then(() => {
+      dbReady = true;
     })
-  );
+    .catch((err) => {
+      dbError = err instanceof Error ? err.message : String(err);
+      console.error('Database initialization failed:', err);
+    });
+
+  // === Health (responds immediately for platform liveness probes) ===
+  app.get('/api/health', (_req, res) => {
+    res.json({ ok: true, dbReady, ...(dbError ? { dbError } : {}) });
+  });
+
+  // Ensure DB initialization has settled before handling stateful API routes
+  app.use('/api', async (_req, res, next) => {
+    if (!dbReady && !dbError) {
+      await dbReadyPromise;
+    }
+    if (dbError && !dbReady) {
+      res.status(503).json({ error: 'Database unavailable. Please try again shortly.' });
+      return;
+    }
+    next();
+  });
 
   // CSRF check for cookie-authenticated state-changing API requests
   app.use('/api', (req, res, next) => {
@@ -114,11 +162,6 @@ async function startServer(): Promise<void> {
   });
 
   app.use(express.json({ limit: '256kb' }));
-
-  // === Health ===
-  app.get('/api/health', (_req, res) => {
-    res.json({ ok: true });
-  });
 
   // === Authentication Routes ===
   app.post('/api/auth/register', async (req, res) => {
@@ -575,6 +618,7 @@ async function startServer(): Promise<void> {
   attachMultiplayerWebSocket(server);
 
   if (process.env.NODE_ENV !== 'production') {
+    const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: { middlewareMode: true },
       appType: 'spa',
@@ -588,10 +632,33 @@ async function startServer(): Promise<void> {
     });
   }
 
+  server.on('error', (err) => {
+    console.error('HTTP server error:', err);
+    process.exit(1);
+  });
+
   server.listen(PORT, '0.0.0.0', () => {
     console.log(`Redline Runner server listening on http://0.0.0.0:${PORT}`);
   });
+
+  const shutdown = (signal: string) => {
+    console.log(`Received ${signal}, shutting down gracefully...`);
+    server.close(() => {
+      process.exit(0);
+    });
+    setTimeout(() => process.exit(0), 5000).unref();
+  };
+  process.on('SIGTERM', () => shutdown('SIGTERM'));
+  process.on('SIGINT', () => shutdown('SIGINT'));
 }
+
+process.on('unhandledRejection', (reason) => {
+  console.error('Unhandled promise rejection:', reason);
+});
+
+process.on('uncaughtException', (err) => {
+  console.error('Uncaught exception:', err);
+});
 
 startServer().catch((err) => {
   console.error('Failed to start server:', err);

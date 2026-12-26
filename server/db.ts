@@ -238,9 +238,31 @@ async function runSchemaInit(): Promise<void> {
   });
 }
 
+const REMOTE_INIT_TIMEOUT_MS = 10_000;
+
+async function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<T>((_, reject) => {
+        timer = setTimeout(() => reject(new Error(`${label} timed out after ${ms}ms`)), ms);
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
 export async function initDb(): Promise<void> {
   try {
-    await runSchemaInit();
+    if (isRemoteDb) {
+      await withTimeout(runSchemaInit(), REMOTE_INIT_TIMEOUT_MS, 'Remote Turso init');
+      console.log('Database initialized (remote Turso).');
+    } else {
+      await runSchemaInit();
+      console.log('Database initialized (local SQLite).');
+    }
   } catch (err) {
     if (!isRemoteDb) {
       throw err;
@@ -252,6 +274,7 @@ export async function initDb(): Promise<void> {
     client = createLocalDbClient();
     isRemoteDb = false;
     await runSchemaInit();
+    console.log('Database initialized (local SQLite fallback).');
   }
 }
 
