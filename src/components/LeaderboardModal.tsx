@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { X, Trophy } from 'lucide-react';
-import { API_URL } from '../api';
+import { API_URL, apiFetch } from '../api';
 import {
   AuthUser,
   CAR_CLASSES,
@@ -58,7 +58,7 @@ export const LeaderboardModal: React.FC<LeaderboardModalProps> = ({
         const url = `${API_URL}/api/leaderboard?car=${encodeURIComponent(
           carFilter
         )}&mode=${encodeURIComponent(modeFilter)}`;
-        const res = await fetch(url, { headers });
+        const res = await apiFetch(url, { headers });
         const rawText = await res.text();
         let data: {
           entries?: LeaderboardEntry[];

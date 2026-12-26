@@ -1,6 +1,6 @@
 import React, { useRef, useState } from 'react';
 import { X, Save, Eye, EyeOff, Upload, Trash2, User } from 'lucide-react';
-import { API_URL } from '../api';
+import { API_URL, apiFetch } from '../api';
 import {
   AVATAR_PRESETS,
   processUploadedAvatar,
@@ -82,7 +82,7 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
         payload.newPassword = newPassword;
       }
 
-      const res = await fetch(`${API_URL}/api/auth/profile`, {
+      const res = await apiFetch(`${API_URL}/api/auth/profile`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',

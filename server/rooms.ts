@@ -15,7 +15,7 @@ import {
   computeUpgradedSpec,
   sanitizeUpgrades,
 } from '../src/game/progression.ts';
-import { verifyAuthToken } from './auth.ts';
+import { extractSessionCookie, verifyAuthToken, verifySessionId } from './auth.ts';
 import { findUserById } from './db.ts';
 
 export type RoomStatus = 'LOBBY' | 'COUNTDOWN' | 'RACING' | 'FINISHED';
@@ -335,6 +335,7 @@ export function attachMultiplayerWebSocket(server: {
 }): void {
   const wss = new WebSocketServer({ noServer: true });
   const aliveSockets = new WeakMap<WebSocket, boolean>();
+  const socketCookieSessions = new WeakMap<WebSocket, string>();
 
   wss.on('error', (err) => {
     console.error('WebSocketServer error:', err);
@@ -386,8 +387,12 @@ export function attachMultiplayerWebSocket(server: {
     }
   });
 
-  wss.on('connection', (ws) => {
+  wss.on('connection', (ws, req) => {
     aliveSockets.set(ws, true);
+    const cookieSession = extractSessionCookie(req);
+    if (cookieSession) {
+      socketCookieSessions.set(ws, cookieSession);
+    }
 
     ws.on('pong', () => {
       aliveSockets.set(ws, true);
@@ -413,17 +418,33 @@ export function attachMultiplayerWebSocket(server: {
 
       if (type === 'auth') {
         const token = typeof msg.token === 'string' ? msg.token : '';
-        const authUser = verifyAuthToken(token);
-        if (!authUser) {
-          sendJson(ws, { type: 'auth:error', message: 'Invalid or expired session.' });
-          return;
-        }
         try {
-          const dbUser = await findUserById(authUser.id);
+          let dbUser = null;
+          const cookieSession = socketCookieSessions.get(ws);
+          if (cookieSession) {
+            const verifiedSession = await verifySessionId(cookieSession);
+            if (verifiedSession) {
+              dbUser = verifiedSession.dbUser;
+            }
+          }
+
+          if (!dbUser && token) {
+            const signedUser = verifyAuthToken(token);
+            if (signedUser) {
+              dbUser = (await findUserById(signedUser.id)) ?? null;
+            } else {
+              const verifiedBearerSession = await verifySessionId(token);
+              if (verifiedBearerSession) {
+                dbUser = verifiedBearerSession.dbUser;
+              }
+            }
+          }
+
           if (!dbUser) {
-            sendJson(ws, { type: 'auth:error', message: 'Account not found.' });
+            sendJson(ws, { type: 'auth:error', message: 'Invalid or expired session.' });
             return;
           }
+
           socketToMeta.set(ws, {
             userId: dbUser.id,
             username: dbUser.username,

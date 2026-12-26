@@ -14,7 +14,7 @@ import {
   Coins,
   Ghost,
 } from 'lucide-react';
-import { API_URL, WS_URL } from './api';
+import { API_URL, WS_URL, apiFetch } from './api';
 import { ArcadeAudio } from './game/audio';
 import { GameEngine, RunSummary } from './game/engine';
 import {
@@ -297,9 +297,11 @@ export default function App() {
   const [tiltEnabled, setTiltEnabled] = useState<boolean>(false);
   const [hapticsEnabled, setHapticsEnabled] = useState<boolean>(true);
 
-  // Auth state (Bearer token kept in React memory)
+  // Auth state (HttpOnly session cookie persists across reloads; short-lived token kept in memory for split-origin WS)
   const [authToken, setAuthToken] = useState<string | null>(null);
   const [authUser, setAuthUser] = useState<AuthUser | null>(null);
+  const [authChecked, setAuthChecked] = useState(false);
+  const didManualAuthRef = useRef(false);
   const authTokenRef = useRef<string | null>(null);
   const authUserRef = useRef<AuthUser | null>(null);
   authTokenRef.current = authToken;
@@ -402,7 +404,7 @@ export default function App() {
       return;
     }
     const timer = window.setTimeout(() => {
-      void fetch(`${API_URL}/api/garage`, {
+      void apiFetch(`${API_URL}/api/garage`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -416,10 +418,47 @@ export default function App() {
     return () => window.clearTimeout(timer);
   }, [authToken, authUserId, selectedCar, customizations]);
 
+  // Silently restore active session from HttpOnly cookie on page reload
+  useEffect(() => {
+    let cancelled = false;
+    const restoreSession = async () => {
+      try {
+        const res = await apiFetch(`${API_URL}/api/auth/me`);
+        if (!res.ok) return;
+        const rawText = await res.text();
+        if (!rawText) return;
+        let data: { token?: string; user?: AuthUser } = {};
+        try {
+          data = JSON.parse(rawText) as typeof data;
+        } catch {
+          return;
+        }
+        if (cancelled || didManualAuthRef.current || !data.token || !data.user) return;
+        setAuthToken(data.token);
+        setAuthUser(data.user);
+        if (data.user.garage) {
+          skipNextCloudSyncRef.current = true;
+          setSelectedCar(data.user.garage.selectedCar);
+          setCustomizations(data.user.garage.customizations);
+        }
+      } catch {
+        // Offline or unreachable server; stay as guest
+      } finally {
+        if (!cancelled) {
+          setAuthChecked(true);
+        }
+      }
+    };
+    void restoreSession();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
   const fetchGhostForCurrentSetup = useCallback(async (mode: SoloGameMode, carId: CarSpecId) => {
     setGhostLoading(true);
     try {
-      const res = await fetch(
+      const res = await apiFetch(
         `${API_URL}/api/ghost?mode=${encodeURIComponent(mode)}&car=${encodeURIComponent(carId)}`
       );
       if (res.ok) {
@@ -451,7 +490,7 @@ export default function App() {
   const settleRunOnServer = useCallback(async (token: string, summary: RunSummary) => {
     const runKey = `run_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
     try {
-      const res = await fetch(`${API_URL}/api/runs/settle`, {
+      const res = await apiFetch(`${API_URL}/api/runs/settle`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -495,7 +534,7 @@ export default function App() {
     async (token: string, summary: RunSummary) => {
       setScoreError(null);
       try {
-        const res = await fetch(`${API_URL}/api/leaderboard`, {
+        const res = await apiFetch(`${API_URL}/api/leaderboard`, {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
@@ -603,14 +642,14 @@ export default function App() {
     engineRef.current?.setCarSpec(selectedCar, activeCustom, activeUpgrades);
   }, [selectedCar, activeCustom, activeUpgrades]);
 
-  // Prompt sign-in if arriving via invite link
+  // Prompt sign-in if arriving via invite link (wait until session restore check completes)
   useEffect(() => {
-    if (pendingInviteCode && !authUser) {
+    if (authChecked && pendingInviteCode && !authUser) {
       setAuthContextMsg(`Sign in or create an account to join Room ${pendingInviteCode}.`);
       setPostAuthIntent('multiplayer');
       setShowAuthModal(true);
     }
-  }, [pendingInviteCode, authUser]);
+  }, [authChecked, pendingInviteCode, authUser]);
 
   // Initialize Canvas GameEngine
   useEffect(() => {
@@ -971,7 +1010,7 @@ export default function App() {
       if (authToken) {
         setUpgradingKey(key);
         try {
-          const res = await fetch(`${API_URL}/api/garage/upgrade`, {
+          const res = await apiFetch(`${API_URL}/api/garage/upgrade`, {
             method: 'POST',
             headers: {
               'Content-Type': 'application/json',
@@ -1098,6 +1137,8 @@ export default function App() {
 
   const handleAuthenticated = useCallback(
     (token: string, user: AuthUser) => {
+      didManualAuthRef.current = true;
+      setAuthChecked(true);
       setAuthToken(token);
       setAuthUser(user);
       setShowAuthModal(false);
@@ -1125,6 +1166,14 @@ export default function App() {
   );
 
   const handleSignOut = useCallback(() => {
+    didManualAuthRef.current = true;
+    const currentToken = authTokenRef.current;
+    void apiFetch(`${API_URL}/api/auth/logout`, {
+      method: 'POST',
+      headers: currentToken ? { Authorization: `Bearer ${currentToken}` } : undefined,
+    }).catch(() => {
+      // Ignore network errors while clearing local session state
+    });
     setAuthToken(null);
     setAuthUser(null);
     setWsError(null);

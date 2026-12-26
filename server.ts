@@ -6,16 +6,24 @@ import path from 'path';
 import { createServer as createViteServer } from 'vite';
 import {
   AuthenticatedRequest,
+  clearSessionCookie,
+  createPersistentSession,
+  extractSessionCookie,
   hashPassword,
   optionalAuth,
   requireAuth,
+  revokeSessionId,
+  setSessionCookie,
   signAuthToken,
   validatePassword,
   validateUsername,
+  verifyCookieCsrf,
   verifyPassword,
 } from './server/auth.ts';
 import {
   createUser,
+  deleteSessionByHash,
+  deleteUserSessions,
   findUserById,
   findUserByUsernameLower,
   getFullUserPayload,
@@ -85,10 +93,25 @@ async function startServer(): Promise<void> {
         }
         callback(null, false);
       },
+      credentials: true,
       methods: ['GET', 'POST', 'OPTIONS'],
-      allowedHeaders: ['Content-Type', 'Authorization'],
+      allowedHeaders: ['Content-Type', 'Authorization', 'X-Requested-With'],
     })
   );
+
+  // CSRF check for cookie-authenticated state-changing API requests
+  app.use('/api', (req, res, next) => {
+    const isMutation =
+      req.method === 'POST' ||
+      req.method === 'PUT' ||
+      req.method === 'PATCH' ||
+      req.method === 'DELETE';
+    if (isMutation && extractSessionCookie(req) && !verifyCookieCsrf(req, allowedOrigins)) {
+      res.status(403).json({ error: 'Cross-origin request rejected.' });
+      return;
+    }
+    next();
+  });
 
   app.use(express.json({ limit: '256kb' }));
 
@@ -134,6 +157,8 @@ async function startServer(): Promise<void> {
         avatar,
         initialGarage
       );
+      const sessionId = await createPersistentSession(created.id);
+      setSessionCookie(req, res, sessionId);
       const token = signAuthToken({ id: created.id, username: created.username });
       const userPayload = await getFullUserPayload(created);
 
@@ -166,6 +191,8 @@ async function startServer(): Promise<void> {
         return;
       }
 
+      const sessionId = await createPersistentSession(user.id);
+      setSessionCookie(req, res, sessionId);
       const token = signAuthToken({ id: user.id, username: user.username });
       const userPayload = await getFullUserPayload(user);
       res.json({
@@ -178,6 +205,22 @@ async function startServer(): Promise<void> {
     }
   });
 
+  app.post('/api/auth/logout', optionalAuth, async (req: AuthenticatedRequest, res) => {
+    try {
+      const cookieSession = extractSessionCookie(req);
+      if (cookieSession) {
+        await revokeSessionId(cookieSession);
+      } else if (req.sessionIdHash) {
+        await deleteSessionByHash(req.sessionIdHash);
+      }
+    } catch (err) {
+      console.error('Logout session cleanup error:', err);
+    } finally {
+      clearSessionCookie(req, res);
+    }
+    res.json({ ok: true });
+  });
+
   app.get('/api/auth/me', requireAuth, async (req: AuthenticatedRequest, res) => {
     try {
       if (!req.user) {
@@ -186,11 +229,13 @@ async function startServer(): Promise<void> {
       }
       const dbUser = await findUserById(req.user.id);
       if (!dbUser) {
+        clearSessionCookie(req, res);
         res.status(401).json({ error: 'Account not found.' });
         return;
       }
+      const token = signAuthToken({ id: dbUser.id, username: dbUser.username });
       const userPayload = await getFullUserPayload(dbUser);
-      res.json({ user: userPayload });
+      res.json({ token, user: userPayload });
     } catch (err) {
       console.error('Auth/me error:', err);
       res.status(500).json({ error: 'Unable to verify session right now.' });
@@ -259,6 +304,12 @@ async function startServer(): Promise<void> {
       if (!updated) {
         res.status(404).json({ error: 'Account not found.' });
         return;
+      }
+
+      if (nextPasswordHash) {
+        await deleteUserSessions(updated.id);
+        const freshSessionId = await createPersistentSession(updated.id);
+        setSessionCookie(req, res, freshSessionId);
       }
 
       const token = signAuthToken({ id: updated.id, username: updated.username });

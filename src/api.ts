@@ -29,3 +29,15 @@ function resolveWsUrl(): string {
 }
 
 export const WS_URL = resolveWsUrl();
+
+export function apiFetch(input: string, init: RequestInit = {}): Promise<Response> {
+  const headers = new Headers(init.headers);
+  if (!headers.has('X-Requested-With')) {
+    headers.set('X-Requested-With', 'RedlineRunner');
+  }
+  return fetch(input, {
+    ...init,
+    credentials: 'include',
+    headers,
+  });
+}

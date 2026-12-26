@@ -1,12 +1,24 @@
 import crypto from 'crypto';
 import type { NextFunction, Request, Response } from 'express';
+import {
+  type DbUser,
+  createSessionRecord,
+  deleteSessionByHash,
+  findValidSessionWithUser,
+  pruneExpiredSessions,
+  touchSessionRecord,
+} from './db.ts';
 
 const SESSION_SECRET =
   process.env.SESSION_SECRET && process.env.SESSION_SECRET.trim().length > 0
     ? process.env.SESSION_SECRET.trim()
     : crypto.randomBytes(32).toString('hex');
 
+export const SESSION_COOKIE_NAME = 'redline_session';
+export const SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+const SESSION_RENEW_THRESHOLD_MS = 24 * 60 * 60 * 1000;
 const TOKEN_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+const LOCALHOST_ORIGIN_RE = /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i;
 
 export interface AuthUser {
   id: number;
@@ -15,6 +27,8 @@ export interface AuthUser {
 
 export interface AuthenticatedRequest extends Request {
   user?: AuthUser;
+  sessionIdHash?: string;
+  authSource?: 'cookie' | 'bearer';
 }
 
 export function validateUsername(raw: unknown): { ok: true; username: string } | { ok: false; error: string } {
@@ -60,6 +74,149 @@ export function verifyPassword(password: string, storedHash: string): boolean {
   } catch {
     return false;
   }
+}
+
+export function generateSessionId(): string {
+  return crypto.randomBytes(32).toString('base64url');
+}
+
+export function hashSessionId(rawId: string): string {
+  return crypto.createHash('sha256').update(rawId).digest('hex');
+}
+
+export function parseCookies(cookieHeader: string | undefined): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (!cookieHeader) return out;
+  for (const part of cookieHeader.split(';')) {
+    const eqIdx = part.indexOf('=');
+    if (eqIdx === -1) continue;
+    const key = part.slice(0, eqIdx).trim();
+    const rawVal = part.slice(eqIdx + 1).trim();
+    if (!key) continue;
+    try {
+      out[key] = decodeURIComponent(rawVal);
+    } catch {
+      out[key] = rawVal;
+    }
+  }
+  return out;
+}
+
+export function extractSessionCookie(req: { headers: { cookie?: string | string[] } }): string | null {
+  const rawHeader = Array.isArray(req.headers.cookie) ? req.headers.cookie.join('; ') : req.headers.cookie;
+  const cookies = parseCookies(rawHeader);
+  const val = cookies[SESSION_COOKIE_NAME];
+  return val && val.length >= 16 && val.length <= 256 ? val : null;
+}
+
+function getRequestProto(req: Request): string {
+  const forwarded = req.headers['x-forwarded-proto'];
+  if (typeof forwarded === 'string' && forwarded.trim().length > 0) {
+    return forwarded.split(',')[0].trim().toLowerCase();
+  }
+  return req.secure ? 'https' : 'http';
+}
+
+function shouldUseSecureCookie(req: Request): boolean {
+  if (process.env.NODE_ENV === 'production') return true;
+  if (getRequestProto(req) === 'https') return true;
+  const origin = req.headers.origin;
+  if (typeof origin === 'string' && origin.startsWith('https://')) return true;
+  return false;
+}
+
+function buildCookieAttributes(req: Request, maxAgeSeconds: number): string {
+  const secure = shouldUseSecureCookie(req);
+  if (secure) {
+    return `Path=/; Max-Age=${maxAgeSeconds}; HttpOnly; Secure; SameSite=None; Partitioned`;
+  }
+  return `Path=/; Max-Age=${maxAgeSeconds}; HttpOnly; SameSite=Lax`;
+}
+
+export function setSessionCookie(req: Request, res: Response, rawSessionId: string): void {
+  const maxAgeSeconds = Math.floor(SESSION_TTL_MS / 1000);
+  res.append(
+    'Set-Cookie',
+    `${SESSION_COOKIE_NAME}=${encodeURIComponent(rawSessionId)}; ${buildCookieAttributes(req, maxAgeSeconds)}`
+  );
+}
+
+export function clearSessionCookie(req: Request, res: Response): void {
+  res.append('Set-Cookie', `${SESSION_COOKIE_NAME}=; ${buildCookieAttributes(req, 0)}`);
+}
+
+export async function createPersistentSession(userId: number): Promise<string> {
+  const rawId = generateSessionId();
+  const idHash = hashSessionId(rawId);
+  const now = Date.now();
+  const expiresAt = now + SESSION_TTL_MS;
+  await createSessionRecord({ idHash, userId, expiresAt, now });
+
+  // Periodically prune expired rows without adding overhead to every login
+  if (Math.random() < 0.05) {
+    void pruneExpiredSessions(now).catch(() => {});
+  }
+  return rawId;
+}
+
+export async function verifySessionId(
+  rawId: string | null | undefined
+): Promise<{ user: AuthUser; dbUser: DbUser; idHash: string } | null> {
+  if (!rawId || typeof rawId !== 'string' || rawId.length < 16 || rawId.length > 256) {
+    return null;
+  }
+  const now = Date.now();
+  const idHash = hashSessionId(rawId);
+  const found = await findValidSessionWithUser(idHash, now);
+  if (!found) return null;
+
+  // Sliding expiration: refresh at most once per 24h while active
+  if (now - found.lastSeenAt >= SESSION_RENEW_THRESHOLD_MS) {
+    const nextExpiry = now + SESSION_TTL_MS;
+    void touchSessionRecord(idHash, now, nextExpiry).catch(() => {});
+  }
+
+  return {
+    user: { id: found.user.id, username: found.user.username },
+    dbUser: found.user,
+    idHash,
+  };
+}
+
+export async function revokeSessionId(rawId: string | null | undefined): Promise<void> {
+  if (!rawId || typeof rawId !== 'string' || rawId.length < 16) return;
+  await deleteSessionByHash(hashSessionId(rawId));
+}
+
+export function verifyCookieCsrf(req: Request, allowedOrigins: Set<string>): boolean {
+  const isDev = process.env.NODE_ENV !== 'production';
+  const originHeader = req.headers.origin;
+  if (typeof originHeader === 'string' && originHeader.trim().length > 0) {
+    const normalizedOrigin = originHeader.trim().replace(/\/$/, '');
+    if (allowedOrigins.has(normalizedOrigin)) return true;
+    if (isDev && LOCALHOST_ORIGIN_RE.test(normalizedOrigin)) return true;
+
+    const forwardedHost = req.headers['x-forwarded-host'];
+    const rawHost =
+      typeof forwardedHost === 'string' && forwardedHost.trim().length > 0
+        ? forwardedHost.split(',')[0].trim()
+        : req.headers.host || '';
+    if (rawHost) {
+      try {
+        const parsed = new URL(normalizedOrigin);
+        if (parsed.host.toLowerCase() === rawHost.toLowerCase()) {
+          return true;
+        }
+      } catch {
+        return false;
+      }
+    }
+    return false;
+  }
+
+  // When Origin is omitted on cookie-authenticated mutations, require a custom header
+  const xrw = req.headers['x-requested-with'];
+  return typeof xrw === 'string' && xrw.trim().length > 0;
 }
 
 interface TokenPayload {
@@ -124,22 +281,62 @@ export function extractBearerToken(req: Request): string | null {
   return match ? match[1].trim() : null;
 }
 
-export function requireAuth(req: AuthenticatedRequest, res: Response, next: NextFunction): void {
-  const token = extractBearerToken(req);
-  const user = verifyAuthToken(token);
-  if (!user) {
-    res.status(401).json({ error: 'Authentication required.' });
-    return;
+async function resolveRequestAuth(req: AuthenticatedRequest): Promise<void> {
+  const cookieSession = extractSessionCookie(req);
+  if (cookieSession) {
+    const session = await verifySessionId(cookieSession);
+    if (session) {
+      req.user = session.user;
+      req.sessionIdHash = session.idHash;
+      req.authSource = 'cookie';
+      return;
+    }
   }
-  req.user = user;
-  next();
+
+  const bearer = extractBearerToken(req);
+  if (bearer) {
+    const signedUser = verifyAuthToken(bearer);
+    if (signedUser) {
+      req.user = signedUser;
+      req.authSource = 'bearer';
+      return;
+    }
+    const session = await verifySessionId(bearer);
+    if (session) {
+      req.user = session.user;
+      req.sessionIdHash = session.idHash;
+      req.authSource = 'bearer';
+    }
+  }
 }
 
-export function optionalAuth(req: AuthenticatedRequest, _res: Response, next: NextFunction): void {
-  const token = extractBearerToken(req);
-  const user = verifyAuthToken(token);
-  if (user) {
-    req.user = user;
+export async function requireAuth(
+  req: AuthenticatedRequest,
+  res: Response,
+  next: NextFunction
+): Promise<void> {
+  try {
+    await resolveRequestAuth(req);
+    if (!req.user) {
+      res.status(401).json({ error: 'Authentication required.' });
+      return;
+    }
+    next();
+  } catch (err) {
+    console.error('Auth verification error:', err);
+    res.status(500).json({ error: 'Unable to verify session right now.' });
+  }
+}
+
+export async function optionalAuth(
+  req: AuthenticatedRequest,
+  _res: Response,
+  next: NextFunction
+): Promise<void> {
+  try {
+    await resolveRequestAuth(req);
+  } catch (err) {
+    console.warn('Optional auth check failed:', err);
   }
   next();
 }

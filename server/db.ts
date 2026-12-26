@@ -217,6 +217,25 @@ async function runSchemaInit(): Promise<void> {
   await client.execute(
     'CREATE UNIQUE INDEX IF NOT EXISTS idx_scores_user_mode_unique ON scores(user_id, mode, game_mode)'
   );
+
+  await client.executeMultiple(`
+    CREATE TABLE IF NOT EXISTS sessions (
+      id_hash TEXT PRIMARY KEY,
+      user_id INTEGER NOT NULL,
+      created_at INTEGER NOT NULL,
+      last_seen_at INTEGER NOT NULL,
+      expires_at INTEGER NOT NULL,
+      FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_sessions_user_id ON sessions(user_id);
+    CREATE INDEX IF NOT EXISTS idx_sessions_expires_at ON sessions(expires_at);
+  `);
+
+  await client.execute({
+    sql: 'DELETE FROM sessions WHERE expires_at <= ?',
+    args: [Date.now()],
+  });
 }
 
 export async function initDb(): Promise<void> {
@@ -296,6 +315,87 @@ export async function findUserById(id: number): Promise<DbUser | undefined> {
   });
   const row = result.rows[0];
   return row ? mapUserRow(row) : undefined;
+}
+
+export async function createSessionRecord(params: {
+  idHash: string;
+  userId: number;
+  expiresAt: number;
+  now?: number;
+}): Promise<void> {
+  const now = params.now ?? Date.now();
+  await client.execute({
+    sql: `INSERT INTO sessions (id_hash, user_id, created_at, last_seen_at, expires_at)
+          VALUES (?, ?, ?, ?, ?)`,
+    args: [params.idHash, params.userId, now, now, params.expiresAt],
+  });
+}
+
+export async function findValidSessionWithUser(
+  idHash: string,
+  now = Date.now()
+): Promise<{ idHash: string; expiresAt: number; lastSeenAt: number; user: DbUser } | undefined> {
+  const result = await client.execute({
+    sql: `SELECT
+            s.id_hash AS session_id_hash,
+            s.last_seen_at AS session_last_seen_at,
+            s.expires_at AS session_expires_at,
+            u.id, u.username, u.username_lower, u.password_hash, u.avatar,
+            u.credits, u.career_xp, u.total_distance_km, u.total_takedowns,
+            u.total_near_misses, u.total_bosses, u.total_runs, u.best_score,
+            u.garage_json, u.created_at
+          FROM sessions s
+          INNER JOIN users u ON u.id = s.user_id
+          WHERE s.id_hash = ? AND s.expires_at > ?`,
+    args: [idHash, now],
+  });
+  const row = result.rows[0];
+  if (!row) return undefined;
+  return {
+    idHash: String(row.session_id_hash),
+    lastSeenAt: Number(row.session_last_seen_at),
+    expiresAt: Number(row.session_expires_at),
+    user: mapUserRow(row),
+  };
+}
+
+export async function touchSessionRecord(
+  idHash: string,
+  lastSeenAt: number,
+  expiresAt: number
+): Promise<void> {
+  await client.execute({
+    sql: 'UPDATE sessions SET last_seen_at = ?, expires_at = ? WHERE id_hash = ?',
+    args: [lastSeenAt, expiresAt, idHash],
+  });
+}
+
+export async function deleteSessionByHash(idHash: string): Promise<void> {
+  await client.execute({
+    sql: 'DELETE FROM sessions WHERE id_hash = ?',
+    args: [idHash],
+  });
+}
+
+export async function deleteUserSessions(userId: number, exceptIdHash?: string): Promise<void> {
+  if (exceptIdHash) {
+    await client.execute({
+      sql: 'DELETE FROM sessions WHERE user_id = ? AND id_hash != ?',
+      args: [userId, exceptIdHash],
+    });
+  } else {
+    await client.execute({
+      sql: 'DELETE FROM sessions WHERE user_id = ?',
+      args: [userId],
+    });
+  }
+}
+
+export async function pruneExpiredSessions(now = Date.now()): Promise<void> {
+  await client.execute({
+    sql: 'DELETE FROM sessions WHERE expires_at <= ?',
+    args: [now],
+  });
 }
 
 export async function createUser(

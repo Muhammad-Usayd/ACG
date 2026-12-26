@@ -1,6 +1,6 @@
 import React, { useRef, useState } from 'react';
 import { X, UserCheck, UserPlus, Eye, EyeOff, Upload, Trash2 } from 'lucide-react';
-import { API_URL } from '../api';
+import { API_URL, apiFetch } from '../api';
 import {
   AVATAR_PRESETS,
   processUploadedAvatar,
@@ -76,7 +76,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
           ? { username: trimmedUser, password, avatar: selectedAvatar, garage: guestGarage }
           : { username: trimmedUser, password };
 
-      const res = await fetch(endpoint, {
+      const res = await apiFetch(endpoint, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
