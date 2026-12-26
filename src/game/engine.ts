@@ -244,6 +244,14 @@ export class GameEngine {
   private bossesDefeated = 0;
   private lastBossSector = 0;
   private peakSpeedKmh = 0;
+  private wallScrapeTimer = 0;
+  private wallScrapeWarned = false;
+  private antiCampTimer = 0;
+  private antiCampDispatchCooldown = 0;
+  private lastCampAnchorX = 0;
+  private passiveScoreIdleTimer = 0;
+  private lastScoreAnchorX = 0;
+  private idleScoreWarned = false;
 
   private sectorBanner: string | null = null;
   private sectorBannerTimer = 0;
@@ -558,6 +566,14 @@ export class GameEngine {
     this.bossesDefeated = 0;
     this.lastBossSector = 0;
     this.peakSpeedKmh = Math.round(this.playerSpeedKmh);
+    this.wallScrapeTimer = 0;
+    this.wallScrapeWarned = false;
+    this.antiCampTimer = 0;
+    this.antiCampDispatchCooldown = 0;
+    this.lastCampAnchorX = startOffset;
+    this.passiveScoreIdleTimer = 0;
+    this.lastScoreAnchorX = startOffset;
+    this.idleScoreWarned = false;
 
     this.recordedGhostSamples = [{ t: 0, d: 0, x: Number(startOffset.toFixed(3)) }];
     this.ghostSampleTimer = 0;
@@ -875,7 +891,21 @@ export class GameEngine {
     }
 
     const modeScoreMult = this.gameMode === 'blitz' ? 1.35 : this.gameMode === 'hardcore' ? 1.6 : 1.0;
-    this.score += this.playerSpeedKmh * 0.14 * this.combo * modeScoreMult * dt;
+    if (Math.abs(this.playerXOffset - this.lastScoreAnchorX) >= 0.34) {
+      this.lastScoreAnchorX = this.playerXOffset;
+      this.passiveScoreIdleTimer = 0;
+      this.idleScoreWarned = false;
+    } else {
+      this.passiveScoreIdleTimer += dt;
+    }
+    const isPassiveScoreActive = this.passiveScoreIdleTimer < 4.0;
+    if (!isPassiveScoreActive && !this.idleScoreWarned) {
+      this.idleScoreWarned = true;
+      this.triggerCallout('CHANGE LANES TO SCORE', 'amber');
+    }
+    if (isPassiveScoreActive) {
+      this.score += this.playerSpeedKmh * 0.14 * this.combo * modeScoreMult * dt;
+    }
     if (!this.isMultiplayer && this.score > this.highScore) {
       this.highScore = Math.floor(this.score);
       this.isNewBest = true;
@@ -962,6 +992,23 @@ export class GameEngine {
       }
     }
 
+    if (Math.abs(this.playerXOffset) >= 0.865) {
+      this.wallScrapeTimer += dt;
+      if (this.wallScrapeTimer >= 0.5 && !this.wallScrapeWarned) {
+        this.wallScrapeWarned = true;
+        this.triggerCallout('WALL SCRAPE!', 'crimson');
+      }
+      if (this.wallScrapeTimer >= 1.2 && this.invulnTimer <= 0) {
+        this.handleWallScrapeDamage(minSpeed);
+        if (this.status !== 'PLAYING') return;
+      }
+    } else if (Math.abs(this.playerXOffset) < 0.85) {
+      this.wallScrapeTimer = Math.max(0, this.wallScrapeTimer - dt * 1.5);
+      if (this.wallScrapeTimer < 0.25) {
+        this.wallScrapeWarned = false;
+      }
+    }
+
     const targetYaw = Math.max(-0.34, Math.min(0.34, this.playerVx * 0.18 + oilWobble * 0.14));
     this.playerYaw += (targetYaw - this.playerYaw) * Math.min(1, dt * 14);
 
@@ -1016,6 +1063,14 @@ export class GameEngine {
 
     this.audio.updateContinuous(true, this.playerSpeedKmh / this.effectiveSpec.maxSpeedKmh, this.isNitroActive, driftIntensity);
 
+    if (Math.abs(this.playerXOffset - this.lastCampAnchorX) >= 0.14) {
+      this.lastCampAnchorX = this.playerXOffset;
+      this.antiCampTimer = 0;
+    } else {
+      this.antiCampTimer += dt;
+    }
+    this.antiCampDispatchCooldown = Math.max(0, this.antiCampDispatchCooldown - dt);
+
     const modeDensityMult =
       this.gameMode === 'hardcore' ? 0.65 : this.gameMode === 'blitz' ? 0.78 : 1.0;
     const densityFactor = Math.max(0.36, (1.0 - (this.sector - 1) * 0.11) * modeDensityMult);
@@ -1024,6 +1079,14 @@ export class GameEngine {
       this.trafficSpawnTimer = (0.62 + this.rng() * 0.75) * densityFactor;
       if (this.traffic.length < 9 + this.sector + (this.gameMode === 'hardcore' ? 3 : 0)) {
         this.spawnTrafficCar(false);
+      }
+    } else if (
+      this.antiCampTimer >= 2.6 &&
+      this.antiCampDispatchCooldown <= 0 &&
+      this.traffic.length < 10 + this.sector + (this.gameMode === 'hardcore' ? 3 : 0)
+    ) {
+      if (this.spawnTrafficCar(false, undefined, this.clampTrafficOffset(this.playerXOffset))) {
+        this.antiCampDispatchCooldown = 1.75;
       }
     }
 
@@ -1145,15 +1208,47 @@ export class GameEngine {
     return this.mobileMode ? this.height * 0.67 : this.height * 0.77;
   }
 
-  private spawnTrafficCar(isRival: boolean, customY?: number): void {
-    const lane = Math.floor(this.rng() * 4);
-    const xOffset = this.laneToOffset(lane);
+  private clampTrafficOffset(offset: number): number {
+    return Math.max(-0.86, Math.min(0.86, offset));
+  }
+
+  private spawnTrafficCar(isRival: boolean, customY?: number, forcedXOffset?: number): boolean {
+    const laneRoll = Math.floor(this.rng() * 4);
+    let xOffset = this.laneToOffset(laneRoll);
+    let lane = laneRoll;
+
+    if (forcedXOffset !== undefined) {
+      xOffset = this.clampTrafficOffset(forcedXOffset);
+      lane = Math.max(0, Math.min(3, Math.round((xOffset + 0.75) / 0.5)));
+    } else if (this.status === 'PLAYING' && customY === undefined && !isRival) {
+      // Use Math.random() for player-line/divider/edge targeting so shared multiplayer track seeds stay aligned
+      const isLingering = this.antiCampTimer >= 2.0;
+      const directTargetChance = isLingering ? 0.7 : 0.22;
+      const dividerEdgeChance = isLingering ? 0.2 : 0.28;
+      const targetRoll = Math.random();
+      if (targetRoll < directTargetChance) {
+        xOffset = this.clampTrafficOffset(this.playerXOffset);
+        lane = Math.max(0, Math.min(3, Math.round((xOffset + 0.75) / 0.5)));
+      } else if (targetRoll < directTargetChance + dividerEdgeChance) {
+        const dividerAndEdgeOffsets = [-0.86, -0.5, 0.0, 0.5, 0.86];
+        xOffset = dividerAndEdgeOffsets[Math.floor(Math.random() * dividerAndEdgeOffsets.length)];
+        lane = Math.max(0, Math.min(3, Math.round((xOffset + 0.75) / 0.5)));
+      }
+    }
 
     const spawnY = customY ?? (isRival ? this.height + 110 : -110);
+    let bandCount = 0;
     for (const other of this.traffic) {
       if (Math.abs(other.y - spawnY) < 125 && Math.abs(other.xOffset - xOffset) < 0.42) {
-        return;
+        return false;
       }
+      if (!isRival && Math.abs(other.y - spawnY) < 160 && other.rivalState !== 'spun_out') {
+        bandCount += 1;
+      }
+    }
+    // Always preserve at least one open escape gap across the highway width
+    if (!isRival && customY === undefined && bandCount >= 3) {
+      return false;
     }
 
     if (isRival) {
@@ -1184,7 +1279,7 @@ export class GameEngine {
         passed: false,
       });
       this.triggerCallout('RIVAL INTERCEPTOR INBOUND', 'crimson');
-      return;
+      return true;
     }
 
     const roll = this.rng();
@@ -1228,6 +1323,7 @@ export class GameEngine {
       hitFlash: 0,
       passed: false,
     });
+    return true;
   }
 
   private spawnBossInterceptor(): void {
@@ -1265,11 +1361,15 @@ export class GameEngine {
 
   private spawnOncomingCar(): void {
     const lane = this.rng() < 0.5 ? 0 : 3;
-    const xOffset = this.laneToOffset(lane);
+    const xOffset =
+      this.status === 'PLAYING' && Math.abs(this.playerXOffset) >= 0.72
+        ? Math.sign(this.playerXOffset) * 0.86
+        : this.laneToOffset(lane);
+    const resolvedLane = xOffset < 0 ? 0 : 3;
     this.traffic.push({
       id: this.nextEntityId++,
       kind: 'oncoming',
-      lane,
+      lane: resolvedLane,
       xOffset,
       targetXOffset: xOffset,
       y: -140,
@@ -1639,7 +1739,13 @@ export class GameEngine {
         } else {
           car.xOffset += (carScreenX >= playerX ? 0.35 : -0.35) * dt * 4;
         }
-      } else if (!car.nearMissed && dy < hitH + 14 * scale && dx < hitW + 28 * scale && this.playerSpeedKmh > 125) {
+      } else if (
+        !car.nearMissed &&
+        Math.abs(this.playerXOffset) < 0.84 &&
+        dy < hitH + 14 * scale &&
+        dx < hitW + 28 * scale &&
+        this.playerSpeedKmh > 125
+      ) {
         car.nearMissed = true;
         this.nearMissCount += 1;
         this.combo = Math.min(8, this.combo + 1);
@@ -1656,8 +1762,10 @@ export class GameEngine {
 
       if (!car.passed && car.y > playerY + 60) {
         car.passed = true;
-        const modeScoreMult = this.gameMode === 'blitz' ? 1.35 : this.gameMode === 'hardcore' ? 1.6 : 1.0;
-        this.score += 35 * this.combo * modeScoreMult;
+        if (this.passiveScoreIdleTimer < 4.0 && Math.abs(this.playerXOffset) < 0.84) {
+          const modeScoreMult = this.gameMode === 'blitz' ? 1.35 : this.gameMode === 'hardcore' ? 1.6 : 1.0;
+          this.score += 35 * this.combo * modeScoreMult;
+        }
       }
 
       if (car.y > this.height + 160 || car.y < -360) {
@@ -1693,6 +1801,40 @@ export class GameEngine {
       this.triggerGameOver(true);
     } else {
       this.triggerCallout('IMPACT! ARMOR -1', 'crimson');
+      this.emitHudSnapshot();
+    }
+  }
+
+  private handleWallScrapeDamage(minSpeed: number): void {
+    const side = Math.sign(this.playerXOffset || 1);
+    this.wallScrapeTimer = 0;
+    this.wallScrapeWarned = false;
+    this.armor -= 1;
+    this.invulnTimer = 1.45 + this.effectiveSpec.extraInvulnSec;
+    this.playerHitFlash = 0.22;
+    this.playerSquash = -0.11;
+    this.combo = 1;
+    this.comboDecayTimer = 0;
+
+    this.playerXOffset = Math.max(-0.84, Math.min(0.84, this.playerXOffset - side * 0.05));
+    this.playerVx = -side * 2.2;
+    const speedKeep = this.upgrades.armor >= 1 ? 0.78 : 0.68;
+    this.playerSpeedKmh = Math.max(minSpeed, this.playerSpeedKmh * speedKeep);
+
+    this.hitstopTimer = 0.045;
+    this.shakeMag = 14;
+    this.audio.playCrash(true);
+    this.triggerHaptic([40, 20, 60]);
+    const playerY = this.getPlayerY();
+    const playerX = this.getRoadCenterX(playerY) + this.playerXOffset * this.getRoadHalfWidth();
+    this.spawnBurst(playerX + side * 18, playerY, '#FB923C', 20, 'spark');
+    this.spawnBurst(playerX + side * 18, playerY, '#E2E8F0', 8, 'debris');
+
+    if (this.armor <= 0) {
+      this.armor = 0;
+      this.triggerGameOver(true);
+    } else {
+      this.triggerCallout('WALL IMPACT! ARMOR -1', 'crimson');
       this.emitHudSnapshot();
     }
   }
