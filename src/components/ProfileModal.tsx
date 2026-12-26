@@ -7,6 +7,7 @@ import {
   resolveAvatarSrc,
 } from '../game/avatars';
 import { AuthUser } from '../game/types';
+import { DriverIdentity } from './DriverIdentity';
 
 interface ProfileModalProps {
   authToken: string;
@@ -124,6 +125,12 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
             <h2 className="font-display text-3xl sm:text-4xl font-extrabold italic tracking-tight text-[#f5f2eb] mt-0.5">
               Edit Profile
             </h2>
+            <div className="mt-1.5">
+              <DriverIdentity
+                username={authUser.username}
+                nameClassName="text-sm font-semibold text-[#cbd5e1]"
+              />
+            </div>
           </div>
           <button
             type="button"

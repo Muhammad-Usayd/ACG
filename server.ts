@@ -33,6 +33,7 @@ import {
   purchaseUserUpgrade,
   saveUserGarageCosmetics,
   settleUserRun,
+  unlockUserCar,
   updateUserProfile,
 } from './server/db.ts';
 import { attachMultiplayerWebSocket, roomExists } from './server/rooms.ts';
@@ -270,7 +271,7 @@ async function startServer(): Promise<void> {
         res.status(401).json({ error: 'Authentication required.' });
         return;
       }
-      const dbUser = await findUserById(req.user.id);
+      const dbUser = req.dbUser ?? (await findUserById(req.user.id));
       if (!dbUser) {
         clearSessionCookie(req, res);
         res.status(401).json({ error: 'Account not found.' });
@@ -291,7 +292,7 @@ async function startServer(): Promise<void> {
         res.status(401).json({ error: 'Authentication required.' });
         return;
       }
-      const dbUser = await findUserById(req.user.id);
+      const dbUser = req.dbUser ?? (await findUserById(req.user.id));
       if (!dbUser) {
         res.status(401).json({ error: 'Account not found.' });
         return;
@@ -374,7 +375,7 @@ async function startServer(): Promise<void> {
         res.status(401).json({ error: 'Authentication required.' });
         return;
       }
-      const dbUser = await findUserById(req.user.id);
+      const dbUser = req.dbUser ?? (await findUserById(req.user.id));
       if (!dbUser) {
         res.status(401).json({ error: 'Account not found.' });
         return;
@@ -386,6 +387,8 @@ async function startServer(): Promise<void> {
         stats: userPayload.stats,
         garage: userPayload.garage,
         missions: userPayload.missions,
+        modeBestScores: userPayload.modeBestScores,
+        isGrandmaster: userPayload.isGrandmaster,
       });
     } catch (err) {
       console.error('Career fetch error:', err);
@@ -441,6 +444,30 @@ async function startServer(): Promise<void> {
     } catch (err) {
       console.error('Upgrade purchase error:', err);
       res.status(500).json({ error: 'Unable to purchase upgrade right now.' });
+    }
+  });
+
+  app.post('/api/garage/unlock', requireAuth, async (req: AuthenticatedRequest, res) => {
+    try {
+      if (!req.user) {
+        res.status(401).json({ error: 'Authentication required.' });
+        return;
+      }
+      const carSpec = typeof req.body?.carSpec === 'string' ? req.body.carSpec : '';
+      const outcome = await unlockUserCar(req.user.id, carSpec);
+      if (outcome.ok === false) {
+        res.status(outcome.status).json({ error: outcome.error });
+        return;
+      }
+      res.json({
+        credits: outcome.credits,
+        garage: outcome.garage,
+        modeBestScores: outcome.modeBestScores,
+        isGrandmaster: outcome.isGrandmaster,
+      });
+    } catch (err) {
+      console.error('Vehicle unlock error:', err);
+      res.status(500).json({ error: 'Unable to unlock vehicle right now.' });
     }
   });
 
@@ -541,7 +568,7 @@ async function startServer(): Promise<void> {
         res.status(401).json({ error: 'Authentication required.' });
         return;
       }
-      const dbUser = await findUserById(req.user.id);
+      const dbUser = req.dbUser ?? (await findUserById(req.user.id));
       if (!dbUser) {
         res.status(401).json({ error: 'Account not found.' });
         return;
@@ -599,9 +626,28 @@ async function startServer(): Promise<void> {
         ghostSamples,
       });
 
+      if (!updated) {
+        res.status(201).json({
+          id,
+          updated: false,
+          myRank: null,
+        });
+        return;
+      }
+
       const rankMode = mode === 'multiplayer' ? 'multiplayer' : gameMode;
-      const board = await getLeaderboardData('all', rankMode, dbUser.id, 25);
-      res.status(201).json({ id, updated, myRank: board.myEntry?.rank ?? null });
+      const [board, updatedPayload] = await Promise.all([
+        getLeaderboardData('all', rankMode, dbUser.id, 25),
+        getFullUserPayload(dbUser),
+      ]);
+      res.status(201).json({
+        id,
+        updated,
+        myRank: board.myEntry?.rank ?? null,
+        modeBestScores: updatedPayload.modeBestScores,
+        isGrandmaster: updatedPayload.isGrandmaster,
+        garage: updatedPayload.garage,
+      });
     } catch (err) {
       console.error('Leaderboard submit error:', err);
       res.status(500).json({ error: 'Unable to save score right now.' });

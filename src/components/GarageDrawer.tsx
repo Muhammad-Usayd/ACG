@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { X, RotateCcw, Check, Coins, Zap } from 'lucide-react';
+import { X, RotateCcw, Check, Coins, Zap, Lock, Unlock } from 'lucide-react';
 import {
   CAR_CLASSES,
   CAR_SPECS,
@@ -18,18 +18,23 @@ import {
   WHEEL_OPTIONS,
   computeUpgradedSpec,
   getCarSpec,
+  getCarUnlockCost,
   getNextUpgradeCost,
 } from '../game/types';
 import { CarSpotlightSvg, MiniCarPreview } from './TitleLogo';
 
 interface GarageDrawerProps {
   selectedCar: CarSpecId;
+  unlockedCars: string[];
   customizations: Record<string, CarCustomization>;
   upgrades: Record<string, CarUpgrades>;
   credits: number;
   upgradingKey: UpgradeKey | null;
   upgradeError: string | null;
+  unlockingCarId: CarSpecId | null;
+  unlockError: string | null;
   onSelectCar: (id: CarSpecId) => void;
+  onUnlockCar: (id: CarSpecId) => void;
   onUpdateCustomization: (carId: CarSpecId, custom: CarCustomization) => void;
   onResetCustomization: (carId: CarSpecId) => void;
   onPurchaseUpgrade: (carId: CarSpecId, key: UpgradeKey) => void;
@@ -38,18 +43,26 @@ interface GarageDrawerProps {
 
 export const GarageDrawer: React.FC<GarageDrawerProps> = ({
   selectedCar,
+  unlockedCars,
   customizations,
   upgrades,
   credits,
   upgradingKey,
   upgradeError,
+  unlockingCarId,
+  unlockError,
   onSelectCar,
+  onUnlockCar,
   onUpdateCustomization,
   onResetCustomization,
   onPurchaseUpgrade,
   onClose,
 }) => {
-  const activeSpec = getCarSpec(selectedCar);
+  const unlockedSet = new Set(unlockedCars);
+  const [previewCarId, setPreviewCarId] = useState<CarSpecId>(selectedCar);
+  const activeSpec = getCarSpec(previewCarId);
+  const isActiveUnlocked = unlockedSet.has(activeSpec.id);
+  const activeUnlockCost = getCarUnlockCost(activeSpec.id);
   const [activeClass, setActiveClass] = useState<CarClassId>(activeSpec.carClass);
   const activeCustom = customizations[activeSpec.id] ?? activeSpec.defaultCustomization;
   const activeUpgrades = upgrades[activeSpec.id] ?? DEFAULT_CAR_UPGRADES;
@@ -57,9 +70,18 @@ export const GarageDrawer: React.FC<GarageDrawerProps> = ({
 
   const carsInClass = CAR_SPECS.filter((c) => c.carClass === activeClass);
   const classInfo = CAR_CLASSES.find((c) => c.id === activeClass);
+  const unlockedTotalCount = CAR_SPECS.filter((c) => unlockedSet.has(c.id)).length;
 
   const patchCustom = (partial: Partial<CarCustomization>) => {
+    if (!isActiveUnlocked) return;
     onUpdateCustomization(activeSpec.id, { ...activeCustom, ...partial });
+  };
+
+  const handleCarCardClick = (carId: CarSpecId) => {
+    setPreviewCarId(carId);
+    if (unlockedSet.has(carId)) {
+      onSelectCar(carId);
+    }
   };
 
   return (
@@ -78,7 +100,7 @@ export const GarageDrawer: React.FC<GarageDrawerProps> = ({
         <div className="flex items-center justify-between gap-4 px-4 sm:px-6 py-4 border-b border-white/10 pt-safe shrink-0">
           <div>
             <span className="text-[11px] font-medium tracking-[0.16em] text-[#94a3b8] uppercase">
-              Garage · {CAR_SPECS.length} Vehicles
+              Garage · {unlockedTotalCount}/{CAR_SPECS.length} Unlocked
             </span>
             <h2 className="font-display text-2xl sm:text-3xl font-extrabold italic tracking-tight text-[#f5f2eb]">
               Showroom &amp; Tuning
@@ -160,6 +182,42 @@ export const GarageDrawer: React.FC<GarageDrawerProps> = ({
                   </div>
                 </div>
               </div>
+
+              {!isActiveUnlocked && (
+                <div className="pt-2 flex flex-col gap-2">
+                  {unlockError && (
+                    <div role="alert" className="text-xs text-[#fca5a5] bg-[#ef4444]/15 border border-[#ef4444]/40 px-3 py-1.5">
+                      {unlockError}
+                    </div>
+                  )}
+                  <button
+                    type="button"
+                    disabled={credits < activeUnlockCost || unlockingCarId !== null}
+                    onClick={() => onUnlockCar(activeSpec.id)}
+                    className={`min-h-[42px] px-4 text-xs font-bold uppercase tracking-wider border flex items-center justify-center gap-2 transition-colors whitespace-nowrap ${
+                      credits >= activeUnlockCost && unlockingCarId === null
+                        ? 'bg-[#f59e0b] hover:bg-[#d97706] border-[#f59e0b] text-[#0c0e12] cursor-pointer'
+                        : 'bg-[#171c26] border-white/15 text-[#94a3b8] cursor-not-allowed'
+                    }`}
+                  >
+                    {unlockingCarId === activeSpec.id ? (
+                      <>
+                        <Unlock className="w-4 h-4" />
+                        <span>Unlocking...</span>
+                      </>
+                    ) : (
+                      <>
+                        <Lock className="w-3.5 h-3.5" />
+                        <span>
+                          {credits >= activeUnlockCost
+                            ? `Unlock ${activeSpec.name} · ${activeUnlockCost.toLocaleString()} CR`
+                            : `Need ${activeUnlockCost.toLocaleString()} CR to Unlock`}
+                        </span>
+                      </>
+                    )}
+                  </button>
+                </div>
+              )}
             </div>
           </div>
 
@@ -197,7 +255,10 @@ export const GarageDrawer: React.FC<GarageDrawerProps> = ({
           {/* Vehicles Grid inside Active Class */}
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
             {carsInClass.map((spec) => {
-              const active = spec.id === selectedCar;
+              const isSelected = spec.id === selectedCar;
+              const isPreview = spec.id === previewCarId;
+              const unlocked = unlockedSet.has(spec.id);
+              const unlockCost = getCarUnlockCost(spec.id);
               const custom = customizations[spec.id] ?? spec.defaultCustomization;
               const carUps = upgrades[spec.id] ?? DEFAULT_CAR_UPGRADES;
               const eff = computeUpgradedSpec(spec, carUps);
@@ -206,18 +267,25 @@ export const GarageDrawer: React.FC<GarageDrawerProps> = ({
                 <button
                   key={spec.id}
                   type="button"
-                  onClick={() => onSelectCar(spec.id)}
+                  onClick={() => handleCarCardClick(spec.id)}
                   className={`p-3 border text-left transition-colors cursor-pointer flex items-center justify-between gap-3 min-h-[68px] ${
-                    active
+                    isSelected
                       ? 'bg-[#171c26] border-[#e63946]'
-                      : 'bg-[#0c0e12] border-white/10 hover:border-white/25'
+                      : isPreview
+                        ? 'bg-[#171c26] border-[#f59e0b]'
+                        : unlocked
+                          ? 'bg-[#0c0e12] border-white/10 hover:border-white/25'
+                          : 'bg-[#0c0e12]/70 border-white/8 hover:border-white/25 opacity-85'
                   }`}
                 >
                   <div className="flex items-center gap-3 min-w-0">
-                    <MiniCarPreview spec={spec} customization={custom} />
+                    <div className={unlocked ? '' : 'grayscale opacity-70'}>
+                      <MiniCarPreview spec={spec} customization={custom} />
+                    </div>
                     <div className="min-w-0">
-                      <div className="font-display text-lg font-bold text-[#f5f2eb] leading-tight truncate">
-                        {spec.name}
+                      <div className="font-display text-lg font-bold text-[#f5f2eb] leading-tight truncate flex items-center gap-1.5">
+                        <span className="truncate">{spec.name}</span>
+                        {!unlocked && <Lock className="w-3.5 h-3.5 text-[#f59e0b] shrink-0" />}
                       </div>
                       <div className="text-[11px] text-[#94a3b8] truncate">
                         {eff.maxSpeedKmh} km/h · Armor {eff.maxArmor}
@@ -225,18 +293,22 @@ export const GarageDrawer: React.FC<GarageDrawerProps> = ({
                       </div>
                     </div>
                   </div>
-                  {active && (
+                  {isSelected ? (
                     <span className="text-[10px] font-bold tracking-wider text-[#e63946] uppercase shrink-0">
                       Active
                     </span>
-                  )}
+                  ) : !unlocked ? (
+                    <span className="font-mono-num text-[11px] font-bold text-[#f59e0b] shrink-0">
+                      {unlockCost.toLocaleString()} CR
+                    </span>
+                  ) : null}
                 </button>
               );
             })}
           </div>
 
           {/* Performance Tuning (Upgrades) */}
-          <div className="border-t border-white/10 pt-4 flex flex-col gap-3">
+          <div className={`border-t border-white/10 pt-4 flex flex-col gap-3 ${!isActiveUnlocked ? 'opacity-55 pointer-events-none select-none' : ''}`}>
             <div className="flex items-center justify-between gap-2">
               <div className="flex items-center gap-2">
                 <Zap className="w-4 h-4 text-[#f59e0b]" />
@@ -244,7 +316,9 @@ export const GarageDrawer: React.FC<GarageDrawerProps> = ({
                   Performance Tuning · {activeSpec.name}
                 </span>
               </div>
-              <span className="text-[11px] text-[#94a3b8]">Earn CR from races &amp; missions</span>
+              <span className="text-[11px] text-[#94a3b8]">
+                {isActiveUnlocked ? 'Earn CR from races & missions' : 'Unlock vehicle to tune'}
+              </span>
             </div>
 
             {upgradeError && (
@@ -257,7 +331,7 @@ export const GarageDrawer: React.FC<GarageDrawerProps> = ({
               {UPGRADE_DEFS.map((def) => {
                 const stage = activeUpgrades[def.key] ?? 0;
                 const nextCost = getNextUpgradeCost(stage);
-                const canAfford = nextCost !== null && credits >= nextCost;
+                const canAfford = isActiveUnlocked && nextCost !== null && credits >= nextCost;
                 const busy = upgradingKey === def.key;
                 return (
                   <div
@@ -310,7 +384,7 @@ export const GarageDrawer: React.FC<GarageDrawerProps> = ({
           </div>
 
           {/* Customization Controls */}
-          <div className="border-t border-white/10 pt-4 flex flex-col gap-4">
+          <div className={`border-t border-white/10 pt-4 flex flex-col gap-4 ${!isActiveUnlocked ? 'opacity-55 pointer-events-none select-none' : ''}`}>
             <div className="flex items-center justify-between">
               <span className="text-[11px] font-medium tracking-[0.16em] text-[#94a3b8] uppercase">
                 Customize {activeSpec.name}
@@ -450,8 +524,10 @@ export const GarageDrawer: React.FC<GarageDrawerProps> = ({
         {/* Sticky Drawer Footer */}
         <div className="px-4 sm:px-6 py-3.5 border-t border-white/10 bg-[#0d1017] pb-safe shrink-0 flex items-center justify-between gap-4">
           <div className="text-xs text-[#cbd5e1] truncate">
-            Selected: <strong className="text-[#f5f2eb]">{activeSpec.name}</strong> ·{' '}
-            <span className="font-mono-num text-[#f59e0b]">{effectiveSpec.maxSpeedKmh} km/h</span>
+            Active Ride: <strong className="text-[#f5f2eb]">{getCarSpec(selectedCar).name}</strong> ·{' '}
+            <span className="font-mono-num text-[#f59e0b]">
+              {computeUpgradedSpec(getCarSpec(selectedCar), upgrades[selectedCar] ?? DEFAULT_CAR_UPGRADES).maxSpeedKmh} km/h
+            </span>
           </div>
           <button
             type="button"

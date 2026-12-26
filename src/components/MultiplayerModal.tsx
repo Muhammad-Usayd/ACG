@@ -15,6 +15,7 @@ import {
 } from '../game/types';
 import { MiniCarPreview } from './TitleLogo';
 import { DriverAvatar } from './DriverAvatar';
+import { DriverIdentity } from './DriverIdentity';
 
 interface MultiplayerModalProps {
   authUser: AuthUser;
@@ -135,8 +136,9 @@ export const MultiplayerModal: React.FC<MultiplayerModalProps> = ({
                       #{s.rank}
                     </span>
                     <div className="min-w-0">
-                      <div className="font-semibold text-sm text-[#f5f2eb] truncate">
-                        @{s.username} {isMe ? '· You' : ''}
+                      <div className="font-semibold text-sm text-[#f5f2eb] flex items-center gap-1.5 flex-wrap">
+                        <DriverIdentity username={s.username} compact />
+                        {isMe && <span className="text-xs text-[#f59e0b] font-semibold">· You</span>}
                       </div>
                       <div className="text-xs text-[#94a3b8]">
                         {carName} · {s.distanceKm.toFixed(2)} km · {s.peakSpeedKmh} km/h
@@ -325,8 +327,8 @@ export const MultiplayerModal: React.FC<MultiplayerModalProps> = ({
                       <DriverAvatar avatar={p.avatar} username={p.username} sizeClass="w-7 h-7" />
                       <MiniCarPreview spec={spec} customization={p.customization} />
                       <div className="min-w-0">
-                        <div className="text-sm font-semibold text-[#f5f2eb] truncate">
-                          @{p.username}
+                        <div className="text-sm font-semibold text-[#f5f2eb]">
+                          <DriverIdentity username={p.username} compact />
                         </div>
                         <div className="text-[11px] text-[#94a3b8]">
                           {spec.name} {isRoomHost ? '· Host' : ''}
@@ -425,8 +427,9 @@ export const MultiplayerModal: React.FC<MultiplayerModalProps> = ({
           <div className="flex items-center gap-3">
             <DriverAvatar avatar={authUser.avatar} username={authUser.username} sizeClass="w-10 h-10" iconClass="w-5 h-5 text-[#e63946]" />
             <div>
-              <span className="text-[11px] font-medium tracking-[0.16em] text-[#94a3b8] uppercase">
-                @{authUser.username} · Live Rooms
+              <span className="text-[11px] font-medium tracking-[0.16em] text-[#94a3b8] uppercase flex items-center gap-1.5 flex-wrap">
+                <DriverIdentity username={authUser.username} compact nameClassName="normal-case text-[#cbd5e1]" />
+                <span>· Live Rooms</span>
               </span>
               <h2 className="font-display text-3xl sm:text-4xl font-extrabold italic tracking-tight text-[#f5f2eb]">
                 Multiplayer

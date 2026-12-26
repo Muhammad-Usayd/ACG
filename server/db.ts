@@ -5,18 +5,22 @@ import {
   CAR_SPECS,
   CarCustomization,
   CarSpecId,
+  STARTER_CAR_IDS,
   VALID_CAR_IDS,
   getCarSpec,
+  getCarUnlockCost,
   sanitizeCustomization,
 } from '../src/game/vehicles.ts';
 import {
   CloudGarageState,
   DriverStats,
   EMPTY_DRIVER_STATS,
+  EMPTY_MODE_BEST_SCORES,
   GhostReplay,
   GhostSample,
   MISSION_CATALOG,
   MissionProgressView,
+  ModeBestScores,
   RunSettlementResult,
   SoloGameMode,
   UPGRADE_DEFS,
@@ -26,6 +30,7 @@ import {
   getDailyPeriodKey,
   getNextUpgradeCost,
   getWeeklyPeriodKey,
+  isGrandmasterEligible,
   sanitizeGarageState,
   sanitizeGhostSamples,
   sanitizeUpgrades,
@@ -64,7 +69,55 @@ export interface LeaderboardEntry {
   mode: string;
   gameMode: SoloGameMode;
   careerXp: number;
+  isGrandmaster: boolean;
   createdAt: number;
+}
+
+// Short-lived bounded in-memory caches to keep Turso row reads low
+const LEADERBOARD_CACHE_TTL_MS = 20_000;
+const GHOST_CACHE_TTL_MS = 60_000;
+const MAX_CACHE_ENTRIES = 80;
+
+interface CachedLeaderboard {
+  expiresAt: number;
+  entries: LeaderboardEntry[];
+  totalPlayers: number;
+}
+
+interface CachedGhost {
+  expiresAt: number;
+  ghost: GhostReplay | null;
+}
+
+const leaderboardCache = new Map<string, CachedLeaderboard>();
+const ghostCache = new Map<string, CachedGhost>();
+
+function setBoundedCache<T>(map: Map<string, T>, key: string, value: T): void {
+  if (map.size >= MAX_CACHE_ENTRIES && !map.has(key)) {
+    const oldest = map.keys().next().value;
+    if (oldest !== undefined) map.delete(oldest);
+  }
+  map.set(key, value);
+}
+
+export function invalidateLeaderboardCache(): void {
+  leaderboardCache.clear();
+}
+
+export function invalidateGhostCache(gameMode?: SoloGameMode, carSpec?: string): void {
+  if (!gameMode) {
+    ghostCache.clear();
+    return;
+  }
+  const prefix = `${gameMode}:`;
+  for (const key of ghostCache.keys()) {
+    if (key.startsWith(prefix)) {
+      ghostCache.delete(key);
+    }
+  }
+  if (carSpec) {
+    ghostCache.delete(`${gameMode}:${carSpec}`);
+  }
 }
 
 function createLocalDbClient(): Client {
@@ -193,30 +246,38 @@ async function runSchemaInit(): Promise<void> {
     await client.execute('ALTER TABLE scores ADD COLUMN ghost_json TEXT');
   }
 
-  await client.execute(
-    'CREATE INDEX IF NOT EXISTS idx_scores_mode_car_score ON scores(game_mode, car_spec, score DESC)'
-  );
-
-  // Deduplicate any pre-existing duplicate rows per (user_id, mode, game_mode),
-  // preserving the highest score (tie-breaking to the newest row).
-  await client.execute(`
-    DELETE FROM scores
-    WHERE id NOT IN (
-      SELECT id FROM (
-        SELECT id,
-               ROW_NUMBER() OVER (
-                 PARTITION BY user_id, mode, game_mode
-                 ORDER BY score DESC, id DESC
-               ) AS rn
-        FROM scores
-      )
-      WHERE rn = 1
-    )
+  await client.executeMultiple(`
+    CREATE INDEX IF NOT EXISTS idx_scores_mode_car_score ON scores(game_mode, car_spec, score DESC);
+    CREATE INDEX IF NOT EXISTS idx_scores_solo_user_mode_score ON scores(mode, user_id, game_mode, score);
+    CREATE INDEX IF NOT EXISTS idx_scores_user_car ON scores(user_id, car_spec);
+    CREATE INDEX IF NOT EXISTS idx_scores_mode_score ON scores(mode, game_mode, score DESC);
   `);
 
-  await client.execute(
-    'CREATE UNIQUE INDEX IF NOT EXISTS idx_scores_user_mode_unique ON scores(user_id, mode, game_mode)'
-  );
+  // One-time legacy index migration: only run full-table dedup scan if the new unique index is missing
+  const idxCheck = await client.execute({
+    sql: "SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'idx_scores_user_mode_car_unique' LIMIT 1",
+    args: [],
+  });
+  if (idxCheck.rows.length === 0) {
+    await client.execute('DROP INDEX IF EXISTS idx_scores_user_mode_unique');
+    await client.execute(`
+      DELETE FROM scores
+      WHERE id NOT IN (
+        SELECT id FROM (
+          SELECT id,
+                 ROW_NUMBER() OVER (
+                   PARTITION BY user_id, mode, game_mode, car_spec
+                   ORDER BY score DESC, id DESC
+                 ) AS rn
+          FROM scores
+        )
+        WHERE rn = 1
+      )
+    `);
+    await client.execute(
+      'CREATE UNIQUE INDEX IF NOT EXISTS idx_scores_user_mode_car_unique ON scores(user_id, mode, game_mode, car_spec)'
+    );
+  }
 
   await client.executeMultiple(`
     CREATE TABLE IF NOT EXISTS sessions (
@@ -231,11 +292,6 @@ async function runSchemaInit(): Promise<void> {
     CREATE INDEX IF NOT EXISTS idx_sessions_user_id ON sessions(user_id);
     CREATE INDEX IF NOT EXISTS idx_sessions_expires_at ON sessions(expires_at);
   `);
-
-  await client.execute({
-    sql: 'DELETE FROM sessions WHERE expires_at <= ?',
-    args: [Date.now()],
-  });
 }
 
 const REMOTE_INIT_TIMEOUT_MS = 10_000;
@@ -484,6 +540,7 @@ export async function updateUserProfile(params: {
     args: [params.username, params.userId],
   });
 
+  invalidateLeaderboardCache();
   return findUserById(params.userId);
 }
 
@@ -518,10 +575,71 @@ export async function getUserMissions(userId: number, now = new Date()): Promise
   });
 }
 
+export async function getUserModeBestScores(userId: number): Promise<ModeBestScores> {
+  const res = await client.execute({
+    sql: `SELECT game_mode, MAX(score) AS best
+          FROM scores
+          WHERE user_id = ? AND mode = 'solo'
+          GROUP BY game_mode`,
+    args: [userId],
+  });
+  const best: ModeBestScores = { ...EMPTY_MODE_BEST_SCORES };
+  for (const row of res.rows) {
+    const gm = String(row.game_mode ?? '');
+    const score = Math.max(0, Math.floor(Number(row.best ?? 0)));
+    if (gm === 'classic' || gm === 'blitz' || gm === 'endless' || gm === 'hardcore') {
+      best[gm] = Math.max(best[gm], score);
+    }
+  }
+  return best;
+}
+
+export async function getUserScoredCarIds(userId: number): Promise<string[]> {
+  const res = await client.execute({
+    sql: 'SELECT DISTINCT car_spec FROM scores WHERE user_id = ?',
+    args: [userId],
+  });
+  const out: string[] = [];
+  for (const row of res.rows) {
+    const carId = String(row.car_spec ?? '');
+    if (VALID_CAR_IDS.has(carId)) out.push(carId);
+  }
+  return out;
+}
+
+function mergeUnlockedCars(garage: CloudGarageState, extraCarIds: string[]): string[] {
+  const set = new Set<string>(STARTER_CAR_IDS);
+  for (const id of garage.unlockedCars) {
+    if (VALID_CAR_IDS.has(id)) set.add(id);
+  }
+  if (VALID_CAR_IDS.has(garage.selectedCar)) set.add(garage.selectedCar);
+  for (const id of Object.keys(garage.customizations)) {
+    if (VALID_CAR_IDS.has(id)) set.add(id);
+  }
+  for (const id of Object.keys(garage.upgrades)) {
+    if (VALID_CAR_IDS.has(id)) set.add(id);
+  }
+  for (const id of extraCarIds) {
+    if (VALID_CAR_IDS.has(id)) set.add(id);
+  }
+  return Array.from(set);
+}
+
 export async function getFullUserPayload(user: DbUser) {
   const stats = extractDriverStats(user);
-  const garage = extractCloudGarage(user);
-  const missions = await getUserMissions(user.id);
+  const rawGarage = extractCloudGarage(user);
+  const [missions, modeBestScores, scoredCarIds] = await Promise.all([
+    getUserMissions(user.id),
+    getUserModeBestScores(user.id),
+    getUserScoredCarIds(user.id),
+  ]);
+  const unlockedCars = mergeUnlockedCars(rawGarage, scoredCarIds);
+  const garage: CloudGarageState = { ...rawGarage, unlockedCars };
+  const isGrandmaster = isGrandmasterEligible({
+    unlockedCount: unlockedCars.length,
+    totalCars: CAR_SPECS.length,
+    modeBestScores,
+  });
   return {
     id: user.id,
     username: user.username,
@@ -531,6 +649,8 @@ export async function getFullUserPayload(user: DbUser) {
     stats,
     garage,
     missions,
+    modeBestScores,
+    isGrandmaster,
   };
 }
 
@@ -543,17 +663,160 @@ export async function saveUserGarageCosmetics(
   if (!user) return null;
 
   const existing = extractCloudGarage(user);
+  const scoredCarIds = await getUserScoredCarIds(userId);
+  const effectiveUnlocked = mergeUnlockedCars(existing, scoredCarIds);
+  const unlockedSet = new Set(effectiveUnlocked);
+
+  // Never allow client sync to overwrite upgrades or unlock locked cars
+  const nextSelectedCar = unlockedSet.has(selectedCar) ? selectedCar : existing.selectedCar;
+  const filteredCustomizations: Record<string, CarCustomization> = { ...existing.customizations };
+  for (const [carId, custom] of Object.entries(customizations)) {
+    if (unlockedSet.has(carId) && VALID_CAR_IDS.has(carId)) {
+      filteredCustomizations[carId] = custom;
+    }
+  }
+
   const clean = sanitizeGarageState({
-    selectedCar,
-    customizations,
-    upgrades: existing.upgrades, // Keep server-authoritative upgrades untouched
+    selectedCar: nextSelectedCar,
+    customizations: filteredCustomizations,
+    upgrades: existing.upgrades,
+    unlockedCars: effectiveUnlocked,
   });
+
+  const cleanJson = JSON.stringify(clean);
+  // Skip Turso write if normalized garage JSON is unchanged
+  if (user.garage_json === cleanJson) {
+    return clean;
+  }
 
   await client.execute({
     sql: 'UPDATE users SET garage_json = ? WHERE id = ?',
-    args: [JSON.stringify(clean), userId],
+    args: [cleanJson, userId],
   });
   return clean;
+}
+
+export async function unlockUserCar(
+  userId: number,
+  carSpec: CarSpecId
+): Promise<
+  | {
+      ok: true;
+      credits: number;
+      garage: CloudGarageState;
+      modeBestScores: ModeBestScores;
+      isGrandmaster: boolean;
+    }
+  | { ok: false; status: number; error: string }
+> {
+  if (!VALID_CAR_IDS.has(carSpec)) {
+    return { ok: false, status: 400, error: 'Invalid vehicle ID.' };
+  }
+
+  const tx = await client.transaction('write');
+  try {
+    const res = await tx.execute({
+      sql: 'SELECT credits, garage_json FROM users WHERE id = ?',
+      args: [userId],
+    });
+    const row = res.rows[0];
+    if (!row) {
+      await tx.rollback();
+      return { ok: false, status: 404, error: 'Account not found.' };
+    }
+
+    const scoredRes = await tx.execute({
+      sql: 'SELECT DISTINCT car_spec FROM scores WHERE user_id = ?',
+      args: [userId],
+    });
+    const scoredCarIds = scoredRes.rows
+      .map((r) => String(r.car_spec ?? ''))
+      .filter((id) => VALID_CAR_IDS.has(id));
+
+    const currentCredits = Math.max(0, Math.floor(Number(row.credits ?? 0)));
+    const garage = row.garage_json
+      ? sanitizeGarageState(JSON.parse(String(row.garage_json)))
+      : sanitizeGarageState({});
+
+    const effectiveUnlocked = mergeUnlockedCars(garage, scoredCarIds);
+    const unlockedSet = new Set(effectiveUnlocked);
+
+    const bestRes = await tx.execute({
+      sql: `SELECT game_mode, MAX(score) AS best
+            FROM scores
+            WHERE user_id = ? AND mode = 'solo'
+            GROUP BY game_mode`,
+      args: [userId],
+    });
+    const modeBestScores: ModeBestScores = { ...EMPTY_MODE_BEST_SCORES };
+    for (const r of bestRes.rows) {
+      const gm = String(r.game_mode ?? '');
+      const sc = Math.max(0, Math.floor(Number(r.best ?? 0)));
+      if (gm === 'classic' || gm === 'blitz' || gm === 'endless' || gm === 'hardcore') {
+        modeBestScores[gm] = Math.max(modeBestScores[gm], sc);
+      }
+    }
+
+    if (unlockedSet.has(carSpec)) {
+      const syncedGarage: CloudGarageState = { ...garage, unlockedCars: effectiveUnlocked };
+      await tx.rollback();
+      return {
+        ok: true,
+        credits: currentCredits,
+        garage: syncedGarage,
+        modeBestScores,
+        isGrandmaster: isGrandmasterEligible({
+          unlockedCount: effectiveUnlocked.length,
+          totalCars: CAR_SPECS.length,
+          modeBestScores,
+        }),
+      };
+    }
+
+    const cost = getCarUnlockCost(carSpec);
+    if (currentCredits < cost) {
+      await tx.rollback();
+      return {
+        ok: false,
+        status: 400,
+        error: `Need ${cost.toLocaleString()} CR to unlock ${getCarSpec(carSpec).name}.`,
+      };
+    }
+
+    const nextCredits = currentCredits - cost;
+    const nextUnlocked = Array.from(new Set([...effectiveUnlocked, carSpec]));
+    const nextGarage: CloudGarageState = {
+      ...garage,
+      unlockedCars: nextUnlocked,
+    };
+
+    await tx.execute({
+      sql: 'UPDATE users SET credits = ?, garage_json = ? WHERE id = ?',
+      args: [nextCredits, JSON.stringify(nextGarage), userId],
+    });
+
+    await tx.commit();
+    const isGrandmaster = isGrandmasterEligible({
+      unlockedCount: nextUnlocked.length,
+      totalCars: CAR_SPECS.length,
+      modeBestScores,
+    });
+    if (isGrandmaster) invalidateLeaderboardCache();
+    return {
+      ok: true,
+      credits: nextCredits,
+      garage: nextGarage,
+      modeBestScores,
+      isGrandmaster,
+    };
+  } catch (err) {
+    try {
+      await tx.rollback();
+    } catch {
+      // ignore rollback error
+    }
+    throw err;
+  }
 }
 
 export async function purchaseUserUpgrade(
@@ -583,10 +846,24 @@ export async function purchaseUserUpgrade(
       return { ok: false, status: 404, error: 'Account not found.' };
     }
 
+    const scoredRes = await tx.execute({
+      sql: 'SELECT DISTINCT car_spec FROM scores WHERE user_id = ?',
+      args: [userId],
+    });
+    const scoredCarIds = scoredRes.rows
+      .map((r) => String(r.car_spec ?? ''))
+      .filter((id) => VALID_CAR_IDS.has(id));
+
     const currentCredits = Math.max(0, Math.floor(Number(row.credits ?? 0)));
     const garage = row.garage_json
       ? sanitizeGarageState(JSON.parse(String(row.garage_json)))
       : sanitizeGarageState({});
+    const effectiveUnlocked = mergeUnlockedCars(garage, scoredCarIds);
+    if (!effectiveUnlocked.includes(carSpec)) {
+      await tx.rollback();
+      return { ok: false, status: 400, error: 'Unlock this vehicle before upgrading it.' };
+    }
+    garage.unlockedCars = effectiveUnlocked;
 
     const carUp = sanitizeUpgrades(garage.upgrades[carSpec]);
     const currentStage = carUp[upgradeKey];
@@ -704,10 +981,12 @@ export async function settleUserRun(params: {
 
     let missionCredits = 0;
     const completedMissions: string[] = [];
+    const missionsView: MissionProgressView[] = [];
 
     for (const def of MISSION_CATALOG) {
       const periodKey = def.cadence === 'daily' ? dailyKey : weeklyKey;
-      const prev = missionRows.get(`${def.id}:${periodKey}`) ?? {
+      const existing = missionRows.get(`${def.id}:${periodKey}`);
+      const prev = existing ?? {
         progress: 0,
         completed: false,
         rewardClaimed: false,
@@ -730,19 +1009,35 @@ export async function settleUserRun(params: {
         completedMissions.push(def.id);
       }
 
-      await tx.execute({
-        sql: `INSERT INTO user_missions (user_id, mission_id, period_key, progress, completed, reward_claimed)
-              VALUES (?, ?, ?, ?, ?, ?)
-              ON CONFLICT(user_id, mission_id, period_key)
-              DO UPDATE SET progress = excluded.progress, completed = excluded.completed, reward_claimed = excluded.reward_claimed`,
-        args: [
-          params.userId,
-          def.id,
-          periodKey,
-          nextProgress,
-          nowCompleted ? 1 : 0,
-          rewardClaimed ? 1 : 0,
-        ],
+      // Skip Turso write when mission state did not change (saves up to 6 writes per run)
+      const changed =
+        !existing ||
+        nextProgress !== prev.progress ||
+        nowCompleted !== prev.completed ||
+        rewardClaimed !== prev.rewardClaimed;
+
+      if (changed) {
+        await tx.execute({
+          sql: `INSERT INTO user_missions (user_id, mission_id, period_key, progress, completed, reward_claimed)
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(user_id, mission_id, period_key)
+                DO UPDATE SET progress = excluded.progress, completed = excluded.completed, reward_claimed = excluded.reward_claimed`,
+          args: [
+            params.userId,
+            def.id,
+            periodKey,
+            nextProgress,
+            nowCompleted ? 1 : 0,
+            rewardClaimed ? 1 : 0,
+          ],
+        });
+      }
+
+      missionsView.push({
+        ...def,
+        progress: def.metric === 'distanceKm' ? Number(nextProgress.toFixed(2)) : Math.floor(nextProgress),
+        completed: nowCompleted,
+        periodKey,
       });
     }
 
@@ -787,7 +1082,6 @@ export async function settleUserRun(params: {
       bestScore: nextBest,
     };
 
-    const missions = await getUserMissions(params.userId, now);
     return {
       raceCredits,
       missionCredits,
@@ -795,7 +1089,7 @@ export async function settleUserRun(params: {
       xpEarned,
       completedMissions,
       stats: updatedStats,
-      missions,
+      missions: missionsView,
     };
   } catch (err) {
     try {
@@ -822,6 +1116,19 @@ export async function insertScore(params: {
   ghostCustomization?: CarCustomization;
   ghostSamples?: GhostSample[];
 }): Promise<{ id: number; updated: boolean }> {
+  // Fast indexed read first: skip write transaction completely if this doesn't beat the player's car/mode best
+  const preCheck = await client.execute({
+    sql: `SELECT id, score
+          FROM scores
+          WHERE user_id = ? AND mode = ? AND game_mode = ? AND car_spec = ?
+          LIMIT 1`,
+    args: [params.userId, params.mode, params.gameMode, params.carSpec],
+  });
+  const preRow = preCheck.rows[0];
+  if (preRow && params.score <= Number(preRow.score)) {
+    return { id: Number(preRow.id), updated: false };
+  }
+
   let ghostJson: string | null = null;
   if (params.mode === 'solo' && params.ghostSamples && params.ghostSamples.length >= 4) {
     const cleanSamples = sanitizeGhostSamples(params.ghostSamples);
@@ -843,9 +1150,9 @@ export async function insertScore(params: {
     const existingRes = await tx.execute({
       sql: `SELECT id, score
             FROM scores
-            WHERE user_id = ? AND mode = ? AND game_mode = ?
-            ORDER BY score DESC, id DESC`,
-      args: [params.userId, params.mode, params.gameMode],
+            WHERE user_id = ? AND mode = ? AND game_mode = ? AND car_spec = ?
+            LIMIT 1`,
+      args: [params.userId, params.mode, params.gameMode, params.carSpec],
     });
 
     let rowId: number;
@@ -880,14 +1187,6 @@ export async function insertScore(params: {
       rowId = Number(bestRow.id);
       const existingScore = Number(bestRow.score);
 
-      // Remove any stray duplicate rows if present
-      if (existingRes.rows.length > 1) {
-        await tx.execute({
-          sql: 'DELETE FROM scores WHERE user_id = ? AND mode = ? AND game_mode = ? AND id != ?',
-          args: [params.userId, params.mode, params.gameMode, rowId],
-        });
-      }
-
       if (params.score > existingScore) {
         await tx.execute({
           sql: `UPDATE scores
@@ -912,12 +1211,20 @@ export async function insertScore(params: {
       }
     }
 
-    await tx.execute({
-      sql: 'UPDATE users SET best_score = MAX(best_score, ?) WHERE id = ?',
-      args: [params.score, params.userId],
-    });
+    if (updated) {
+      await tx.execute({
+        sql: 'UPDATE users SET best_score = ? WHERE id = ? AND best_score < ?',
+        args: [params.score, params.userId, params.score],
+      });
+    }
 
     await tx.commit();
+    if (updated) {
+      invalidateLeaderboardCache();
+      if (ghostJson) {
+        invalidateGhostCache(params.gameMode, params.carSpec);
+      }
+    }
     return { id: rowId, updated };
   } catch (err) {
     try {
@@ -934,7 +1241,26 @@ export async function getLeaderboardData(
   modeFilter: string,
   currentUserId: number | null,
   limit = 25
-): Promise<{ entries: LeaderboardEntry[]; myEntry: LeaderboardEntry | null; totalPlayers: number }> {
+): Promise<{
+  entries: LeaderboardEntry[];
+  myEntry: LeaderboardEntry | null;
+  totalPlayers: number;
+}> {
+  const cacheKey = `${carFilter}:${modeFilter}`;
+  const now = Date.now();
+  const cached = leaderboardCache.get(cacheKey);
+  if (cached && cached.expiresAt > now) {
+    const myEntry =
+      currentUserId !== null
+        ? cached.entries.find((e) => e.userId === currentUserId) ?? null
+        : null;
+    return {
+      entries: cached.entries.slice(0, limit),
+      myEntry,
+      totalPlayers: cached.totalPlayers,
+    };
+  }
+
   const conditions: string[] = [];
   const args: InValue[] = [];
 
@@ -959,6 +1285,7 @@ export async function getLeaderboardData(
 
   const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
 
+  // Single query returning each player's highest score inside the selected category/mode
   const baseQuery = `
     WITH ranked AS (
       SELECT
@@ -969,6 +1296,7 @@ export async function getLeaderboardData(
       ${whereClause}
     )
     SELECT r.user_id, r.username, u.avatar AS avatar, COALESCE(u.career_xp, 0) AS career_xp,
+           u.garage_json AS garage_json,
            r.car_spec, r.score, r.distance_km, r.sector,
            r.peak_speed_kmh, r.near_misses, r.takedowns, r.mode, r.game_mode, r.created_at
     FROM ranked r
@@ -979,11 +1307,95 @@ export async function getLeaderboardData(
 
   const result = await client.execute({ sql: baseQuery, args });
 
+  // Only resolve Grandmaster eligibility for top displayed rows (+ current user if outside top N)
+  const checkRows = result.rows.slice(0, limit);
+  if (currentUserId !== null) {
+    const meRow = result.rows.find((r) => Number(r.user_id) === currentUserId);
+    if (meRow && !checkRows.includes(meRow)) {
+      checkRows.push(meRow);
+    }
+  }
+
+  const uids: number[] = [];
+  const garageJsonByUser = new Map<number, string | null>();
+  for (const row of checkRows) {
+    const uid = Number(row.user_id);
+    if (Number.isFinite(uid) && !garageJsonByUser.has(uid)) {
+      uids.push(uid);
+      garageJsonByUser.set(
+        uid,
+        row.garage_json !== null && row.garage_json !== undefined ? String(row.garage_json) : null
+      );
+    }
+  }
+
+  const grandmasterByUser = new Map<number, boolean>();
+  if (uids.length > 0) {
+    const placeholders = uids.map(() => '?').join(', ');
+    const [bestRes, scoredRes] = await Promise.all([
+      client.execute({
+        sql: `SELECT user_id, game_mode, MAX(score) AS best
+              FROM scores
+              WHERE mode = 'solo' AND user_id IN (${placeholders})
+              GROUP BY user_id, game_mode`,
+        args: uids,
+      }),
+      client.execute({
+        sql: `SELECT DISTINCT user_id, car_spec
+              FROM scores
+              WHERE user_id IN (${placeholders})`,
+        args: uids,
+      }),
+    ]);
+
+    const bestByUser = new Map<number, ModeBestScores>();
+    for (const r of bestRes.rows) {
+      const uid = Number(r.user_id);
+      const gm = String(r.game_mode ?? '');
+      const sc = Math.max(0, Math.floor(Number(r.best ?? 0)));
+      const entry = bestByUser.get(uid) ?? { ...EMPTY_MODE_BEST_SCORES };
+      if (gm === 'classic' || gm === 'blitz' || gm === 'endless' || gm === 'hardcore') {
+        entry[gm] = Math.max(entry[gm], sc);
+      }
+      bestByUser.set(uid, entry);
+    }
+
+    const scoredCarsByUser = new Map<number, string[]>();
+    for (const r of scoredRes.rows) {
+      const uid = Number(r.user_id);
+      const carId = String(r.car_spec ?? '');
+      if (!VALID_CAR_IDS.has(carId)) continue;
+      const list = scoredCarsByUser.get(uid);
+      if (list) list.push(carId);
+      else scoredCarsByUser.set(uid, [carId]);
+    }
+
+    for (const uid of uids) {
+      const rawJson = garageJsonByUser.get(uid);
+      let garage: CloudGarageState;
+      try {
+        garage = rawJson ? sanitizeGarageState(JSON.parse(rawJson)) : sanitizeGarageState({});
+      } catch {
+        garage = sanitizeGarageState({});
+      }
+      const unlocked = mergeUnlockedCars(garage, scoredCarsByUser.get(uid) ?? []);
+      grandmasterByUser.set(
+        uid,
+        isGrandmasterEligible({
+          unlockedCount: unlocked.length,
+          totalCars: CAR_SPECS.length,
+          modeBestScores: bestByUser.get(uid),
+        })
+      );
+    }
+  }
+
   const allEntries: LeaderboardEntry[] = result.rows.map((row, idx) => {
     const gm = String(row.game_mode ?? 'classic');
+    const uid = Number(row.user_id);
     return {
       rank: idx + 1,
-      userId: Number(row.user_id),
+      userId: uid,
       username: String(row.username),
       avatar: row.avatar !== null && row.avatar !== undefined ? String(row.avatar) : null,
       carSpec: String(row.car_spec),
@@ -996,8 +1408,15 @@ export async function getLeaderboardData(
       mode: String(row.mode) === 'multiplayer' ? 'multiplayer' : 'solo',
       gameMode: VALID_GAME_MODES.has(gm as SoloGameMode) ? (gm as SoloGameMode) : 'classic',
       careerXp: Number(row.career_xp ?? 0),
+      isGrandmaster: Boolean(grandmasterByUser.get(uid)),
       createdAt: Number(row.created_at),
     };
+  });
+
+  setBoundedCache(leaderboardCache, cacheKey, {
+    expiresAt: now + LEADERBOARD_CACHE_TTL_MS,
+    entries: allEntries,
+    totalPlayers: allEntries.length,
   });
 
   const myEntry =
@@ -1014,6 +1433,13 @@ export async function getTopGhostReplay(
   gameMode: SoloGameMode,
   carSpec?: string
 ): Promise<GhostReplay | null> {
+  const cacheKey = `${gameMode}:${carSpec && VALID_CAR_IDS.has(carSpec) ? carSpec : '__any__'}`;
+  const now = Date.now();
+  const cached = ghostCache.get(cacheKey);
+  if (cached && cached.expiresAt > now) {
+    return cached.ghost;
+  }
+
   const tryQuery = async (filterByCar: boolean): Promise<GhostReplay | null> => {
     const sql = filterByCar
       ? `SELECT username, car_spec, score, game_mode, ghost_json
@@ -1055,9 +1481,16 @@ export async function getTopGhostReplay(
     }
   };
 
+  let ghost: GhostReplay | null = null;
   if (carSpec && VALID_CAR_IDS.has(carSpec)) {
-    const carSpecific = await tryQuery(true);
-    if (carSpecific) return carSpecific;
+    ghost = await tryQuery(true);
   }
-  return tryQuery(false);
+  if (!ghost) {
+    ghost = await tryQuery(false);
+  }
+  setBoundedCache(ghostCache, cacheKey, {
+    expiresAt: now + GHOST_CACHE_TTL_MS,
+    ghost,
+  });
+  return ghost;
 }

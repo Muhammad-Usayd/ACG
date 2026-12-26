@@ -28,26 +28,31 @@ import {
   DEFAULT_CAR_UPGRADES,
   DriverStats,
   EMPTY_DRIVER_STATS,
+  EMPTY_MODE_BEST_SCORES,
   GhostReplay,
   HudSnapshot,
   InputState,
   MISSION_CATALOG,
   MissionProgressView,
+  ModeBestScores,
   MultiplayerStanding,
   RaceFeedItem,
   RoomSnapshot,
   RunSettlementResult,
   SOLO_GAME_MODES,
+  STARTER_CAR_IDS,
   SoloGameMode,
   UpgradeKey,
   VALID_CAR_IDS,
   computeRunRewards,
   computeUpgradedSpec,
   getCarSpec,
+  getCarUnlockCost,
   getCareerRankInfo,
   getDailyPeriodKey,
   getNextUpgradeCost,
   getWeeklyPeriodKey,
+  isGrandmasterEligible,
   sanitizeCustomization,
   sanitizeUpgrades,
 } from './game/types';
@@ -58,6 +63,7 @@ import { LeaderboardModal } from './components/LeaderboardModal';
 import { MultiplayerModal } from './components/MultiplayerModal';
 import { GarageDrawer } from './components/GarageDrawer';
 import { DriverAvatar } from './components/DriverAvatar';
+import { DriverIdentity } from './components/DriverIdentity';
 import { ProfileModal } from './components/ProfileModal';
 import { HowToPlayModal } from './components/HowToPlayModal';
 import { MissionsCareerModal } from './components/MissionsCareerModal';
@@ -112,6 +118,7 @@ interface GuestMissionEntry {
 interface GuestCareerState {
   stats: DriverStats;
   missions: Record<string, GuestMissionEntry>;
+  modeBestScores?: ModeBestScores;
 }
 
 function detectMobileHardware(): boolean {
@@ -129,11 +136,19 @@ function detectMobileHardware(): boolean {
 function loadLocalGarageState(): CloudGarageState {
   try {
     const raw = localStorage.getItem(GARAGE_STORAGE_KEY);
-    if (!raw) return { selectedCar: 'apex', customizations: {}, upgrades: {} };
+    if (!raw) {
+      return {
+        selectedCar: 'apex',
+        customizations: {},
+        upgrades: {},
+        unlockedCars: [...STARTER_CAR_IDS],
+      };
+    }
     const parsed = JSON.parse(raw) as {
       selectedCar?: string;
       customizations?: Record<string, Partial<CarCustomization>>;
       upgrades?: Record<string, Partial<CarUpgrades>>;
+      unlockedCars?: string[];
     };
     const selectedCar =
       parsed.selectedCar && VALID_CAR_IDS.has(parsed.selectedCar) ? parsed.selectedCar : 'apex';
@@ -153,18 +168,44 @@ function loadLocalGarageState(): CloudGarageState {
         }
       }
     }
-    return { selectedCar, customizations: cleanMap, upgrades: cleanUpgrades };
+    const unlockedSet = new Set<string>(STARTER_CAR_IDS);
+    if (Array.isArray(parsed.unlockedCars)) {
+      for (const id of parsed.unlockedCars) {
+        if (typeof id === 'string' && VALID_CAR_IDS.has(id)) unlockedSet.add(id);
+      }
+    }
+    unlockedSet.add(selectedCar);
+    for (const id of Object.keys(cleanMap)) unlockedSet.add(id);
+    for (const id of Object.keys(cleanUpgrades)) unlockedSet.add(id);
+    return {
+      selectedCar,
+      customizations: cleanMap,
+      upgrades: cleanUpgrades,
+      unlockedCars: Array.from(unlockedSet),
+    };
   } catch {
-    return { selectedCar: 'apex', customizations: {}, upgrades: {} };
+    return {
+      selectedCar: 'apex',
+      customizations: {},
+      upgrades: {},
+      unlockedCars: [...STARTER_CAR_IDS],
+    };
   }
 }
 
 function loadGuestCareerState(): GuestCareerState {
   try {
     const raw = localStorage.getItem(GUEST_CAREER_KEY);
-    if (!raw) return { stats: { ...EMPTY_DRIVER_STATS }, missions: {} };
+    if (!raw) {
+      return {
+        stats: { ...EMPTY_DRIVER_STATS },
+        missions: {},
+        modeBestScores: { ...EMPTY_MODE_BEST_SCORES },
+      };
+    }
     const parsed = JSON.parse(raw) as Partial<GuestCareerState>;
     const s = parsed.stats;
+    const mb = parsed.modeBestScores;
     return {
       stats: {
         credits: Math.max(0, Number(s?.credits) || 0),
@@ -177,9 +218,19 @@ function loadGuestCareerState(): GuestCareerState {
         bestScore: Math.max(0, Number(s?.bestScore) || 0),
       },
       missions: parsed.missions && typeof parsed.missions === 'object' ? parsed.missions : {},
+      modeBestScores: {
+        classic: Math.max(0, Number(mb?.classic) || 0),
+        blitz: Math.max(0, Number(mb?.blitz) || 0),
+        endless: Math.max(0, Number(mb?.endless) || 0),
+        hardcore: Math.max(0, Number(mb?.hardcore) || 0),
+      },
     };
   } catch {
-    return { stats: { ...EMPTY_DRIVER_STATS }, missions: {} };
+    return {
+      stats: { ...EMPTY_DRIVER_STATS },
+      missions: {},
+      modeBestScores: { ...EMPTY_MODE_BEST_SCORES },
+    };
   }
 }
 
@@ -257,7 +308,22 @@ function settleGuestRunState(
     bestScore: Math.max(prev.stats.bestScore, summary.score),
   };
 
-  const next: GuestCareerState = { stats: nextStats, missions: nextMissions };
+  const prevModeBests: ModeBestScores = {
+    ...EMPTY_MODE_BEST_SCORES,
+    ...(prev.modeBestScores ?? {}),
+  };
+  const nextModeBestScores: ModeBestScores = summary.isMultiplayer
+    ? prevModeBests
+    : {
+        ...prevModeBests,
+        [summary.gameMode]: Math.max(prevModeBests[summary.gameMode] ?? 0, summary.score),
+      };
+
+  const next: GuestCareerState = {
+    stats: nextStats,
+    missions: nextMissions,
+    modeBestScores: nextModeBestScores,
+  };
   return {
     next,
     settlement: {
@@ -278,6 +344,7 @@ export default function App() {
   const audioRef = useRef<ArcadeAudio | null>(null);
   const wsRef = useRef<WebSocket | null>(null);
   const skipNextCloudSyncRef = useRef(false);
+  const lastSyncedGarageJsonRef = useRef('');
 
   const [initialGarage] = useState(() => loadLocalGarageState());
   const [hud, setHud] = useState<HudSnapshot>(INITIAL_HUD);
@@ -287,6 +354,9 @@ export default function App() {
   );
   const [guestUpgrades, setGuestUpgrades] = useState<Record<string, CarUpgrades>>(
     initialGarage.upgrades
+  );
+  const [guestUnlockedCars, setGuestUnlockedCars] = useState<string[]>(
+    initialGarage.unlockedCars
   );
   const [guestCareer, setGuestCareer] = useState<GuestCareerState>(() => loadGuestCareerState());
   const [isMuted, setIsMuted] = useState(false);
@@ -309,13 +379,28 @@ export default function App() {
   const authUserId = authUser?.id ?? null;
 
   // Derived Career & Garage State (Cloud if signed in, Guest localStorage otherwise)
+  const activeUnlockedCars = Array.from(
+    new Set<string>([
+      ...STARTER_CAR_IDS,
+      ...(authUser?.garage?.unlockedCars ?? guestUnlockedCars),
+    ])
+  );
   const activeUpgradesMap = authUser?.garage?.upgrades ?? guestUpgrades;
   const activeUpgrades = activeUpgradesMap[selectedCar] ?? DEFAULT_CAR_UPGRADES;
   const activeCredits = authUser ? authUser.credits ?? 0 : guestCareer.stats.credits;
   const activeCareerXp = authUser ? authUser.careerXp ?? 0 : guestCareer.stats.careerXp;
   const activeStats = authUser?.stats ?? guestCareer.stats;
   const activeMissions = authUser?.missions ?? buildGuestMissionsView(guestCareer.missions);
-  const rankInfo = getCareerRankInfo(activeCareerXp);
+  const activeModeBestScores: ModeBestScores =
+    authUser?.modeBestScores ?? guestCareer.modeBestScores ?? EMPTY_MODE_BEST_SCORES;
+  const activeIsGrandmaster = authUser
+    ? Boolean(authUser.isGrandmaster)
+    : isGrandmasterEligible({
+        unlockedCount: activeUnlockedCars.length,
+        totalCars: CAR_SPECS.length,
+        modeBestScores: activeModeBestScores,
+      });
+  const rankInfo = getCareerRankInfo(activeCareerXp, activeIsGrandmaster);
 
   const activeSpec = getCarSpec(selectedCar);
   const effectiveSpec = computeUpgradedSpec(activeSpec, activeUpgrades);
@@ -334,9 +419,11 @@ export default function App() {
   const [showLeaderboard, setShowLeaderboard] = useState(false);
   const [showMultiplayer, setShowMultiplayer] = useState(false);
 
-  // Upgrades purchase feedback
+  // Upgrades & car unlock purchase feedback
   const [upgradingKey, setUpgradingKey] = useState<UpgradeKey | null>(null);
   const [upgradeError, setUpgradeError] = useState<string | null>(null);
+  const [unlockingCarId, setUnlockingCarId] = useState<CarSpecId | null>(null);
+  const [unlockError, setUnlockError] = useState<string | null>(null);
 
   // Ghost Rival state
   const [ghostEnabled, setGhostEnabled] = useState(false);
@@ -381,12 +468,17 @@ export default function App() {
     try {
       localStorage.setItem(
         GARAGE_STORAGE_KEY,
-        JSON.stringify({ selectedCar, customizations, upgrades: guestUpgrades })
+        JSON.stringify({
+          selectedCar,
+          customizations,
+          upgrades: guestUpgrades,
+          unlockedCars: guestUnlockedCars,
+        })
       );
     } catch {
       // ignore storage errors
     }
-  }, [selectedCar, customizations, guestUpgrades]);
+  }, [selectedCar, customizations, guestUpgrades, guestUnlockedCars]);
 
   useEffect(() => {
     try {
@@ -399,19 +491,26 @@ export default function App() {
   // Debounced cloud garage cosmetic sync when authenticated
   useEffect(() => {
     if (!authToken || !authUserId) return;
+    const serialized = JSON.stringify({ selectedCar, customizations });
     if (skipNextCloudSyncRef.current) {
       skipNextCloudSyncRef.current = false;
+      lastSyncedGarageJsonRef.current = serialized;
       return;
     }
+    if (serialized === lastSyncedGarageJsonRef.current) return;
     const timer = window.setTimeout(() => {
+      lastSyncedGarageJsonRef.current = serialized;
       void apiFetch(`${API_URL}/api/garage`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
           Authorization: `Bearer ${authToken}`,
         },
-        body: JSON.stringify({ selectedCar, customizations }),
+        body: serialized,
       }).catch((err) => {
+        if (lastSyncedGarageJsonRef.current === serialized) {
+          lastSyncedGarageJsonRef.current = '';
+        }
         console.warn('Garage sync failed:', err);
       });
     }, 450);
@@ -438,6 +537,10 @@ export default function App() {
         setAuthUser(data.user);
         if (data.user.garage) {
           skipNextCloudSyncRef.current = true;
+          lastSyncedGarageJsonRef.current = JSON.stringify({
+            selectedCar: data.user.garage.selectedCar,
+            customizations: data.user.garage.customizations,
+          });
           setSelectedCar(data.user.garage.selectedCar);
           setCustomizations(data.user.garage.customizations);
         }
@@ -564,6 +667,28 @@ export default function App() {
           }
           setScoreError(message);
           return;
+        }
+        try {
+          const data = (await res.json()) as {
+            modeBestScores?: ModeBestScores;
+            isGrandmaster?: boolean;
+            garage?: CloudGarageState;
+          };
+          setAuthUser((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  modeBestScores: data.modeBestScores ?? prev.modeBestScores,
+                  isGrandmaster:
+                    typeof data.isGrandmaster === 'boolean'
+                      ? data.isGrandmaster
+                      : prev.isGrandmaster,
+                  garage: data.garage ?? prev.garage,
+                }
+              : prev
+          );
+        } catch {
+          // Ignore non-JSON body on success
         }
         setScoreSaved(true);
         setScoreError(null);
@@ -963,8 +1088,10 @@ export default function App() {
 
   const handleSelectCar = useCallback(
     (id: CarSpecId) => {
+      if (!activeUnlockedCars.includes(id)) return;
       setSelectedCar(id);
       setUpgradeError(null);
+      setUnlockError(null);
       const spec = getCarSpec(id);
       const custom = customizations[id] ?? spec.defaultCustomization;
       const carUp = activeUpgradesMap[id] ?? DEFAULT_CAR_UPGRADES;
@@ -975,7 +1102,93 @@ export default function App() {
         sendWs({ type: 'room:car', carSpec: id, customization: custom, upgrades: carUp });
       }
     },
-    [customizations, activeUpgradesMap, room, sendWs]
+    [activeUnlockedCars, customizations, activeUpgradesMap, room, sendWs]
+  );
+
+  const handleUnlockCar = useCallback(
+    async (carId: CarSpecId) => {
+      setUnlockError(null);
+      if (activeUnlockedCars.includes(carId)) {
+        handleSelectCar(carId);
+        return;
+      }
+      if (authToken) {
+        setUnlockingCarId(carId);
+        try {
+          const res = await apiFetch(`${API_URL}/api/garage/unlock`, {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${authToken}`,
+            },
+            body: JSON.stringify({ carSpec: carId }),
+          });
+          const rawText = await res.text();
+          let data: {
+            credits?: number;
+            garage?: CloudGarageState;
+            modeBestScores?: ModeBestScores;
+            isGrandmaster?: boolean;
+            error?: string;
+          } = {};
+          if (rawText) {
+            try {
+              data = JSON.parse(rawText) as typeof data;
+            } catch {
+              // Non-JSON response
+            }
+          }
+          if (!res.ok || !data.garage) {
+            setUnlockError(data.error ?? `Could not unlock vehicle (HTTP ${res.status}).`);
+            return;
+          }
+          setAuthUser((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  credits: data.credits ?? prev.credits,
+                  garage: data.garage,
+                  modeBestScores: data.modeBestScores ?? prev.modeBestScores,
+                  isGrandmaster:
+                    typeof data.isGrandmaster === 'boolean'
+                      ? data.isGrandmaster
+                      : prev.isGrandmaster,
+                }
+              : prev
+          );
+          setSelectedCar(carId);
+          const spec = getCarSpec(carId);
+          const custom = customizations[carId] ?? spec.defaultCustomization;
+          const carUp = data.garage.upgrades[carId] ?? DEFAULT_CAR_UPGRADES;
+          engineRef.current?.setCarSpec(carId, custom, carUp);
+          audioRef.current?.unlock();
+          audioRef.current?.playUiTick();
+        } catch {
+          setUnlockError('Network error while unlocking vehicle.');
+        } finally {
+          setUnlockingCarId(null);
+        }
+      } else {
+        const cost = getCarUnlockCost(carId);
+        if (guestCareer.stats.credits < cost) {
+          setUnlockError(`Need ${cost.toLocaleString()} CR to unlock ${getCarSpec(carId).name}.`);
+          return;
+        }
+        setGuestCareer((prev) => ({
+          ...prev,
+          stats: { ...prev.stats, credits: prev.stats.credits - cost },
+        }));
+        setGuestUnlockedCars((prev) => Array.from(new Set([...prev, carId])));
+        setSelectedCar(carId);
+        const spec = getCarSpec(carId);
+        const custom = customizations[carId] ?? spec.defaultCustomization;
+        const carUp = guestUpgrades[carId] ?? DEFAULT_CAR_UPGRADES;
+        engineRef.current?.setCarSpec(carId, custom, carUp);
+        audioRef.current?.unlock();
+        audioRef.current?.playUiTick();
+      }
+    },
+    [activeUnlockedCars, authToken, customizations, guestCareer.stats.credits, guestUpgrades, handleSelectCar]
   );
 
   const handleUpdateCustomization = useCallback(
@@ -1146,6 +1359,10 @@ export default function App() {
 
       if (user.garage) {
         skipNextCloudSyncRef.current = true;
+        lastSyncedGarageJsonRef.current = JSON.stringify({
+          selectedCar: user.garage.selectedCar,
+          customizations: user.garage.customizations,
+        });
         setSelectedCar(user.garage.selectedCar);
         setCustomizations(user.garage.customizations);
       }
@@ -1183,6 +1400,7 @@ export default function App() {
     setScoreSaved(false);
     setScoreError(null);
     setLastSettlement(null);
+    lastSyncedGarageJsonRef.current = '';
     setShowMultiplayer(false);
   }, []);
 
@@ -1326,8 +1544,8 @@ export default function App() {
                     className="min-h-[44px] px-3 border border-white/15 bg-[#171c26] hover:border-white/35 text-xs font-semibold text-[#f5f2eb] flex items-center gap-2 cursor-pointer whitespace-nowrap"
                   >
                     <DriverAvatar avatar={authUser.avatar} username={authUser.username} sizeClass="w-6 h-6" />
-                    <span>@{authUser.username}</span>
-                    <Pencil className="w-3 h-3 text-[#94a3b8]" />
+                    <DriverIdentity username={authUser.username} compact />
+                    <Pencil className="w-3 h-3 text-[#94a3b8] shrink-0" />
                   </button>
                   <button
                     type="button"
@@ -1579,12 +1797,16 @@ export default function App() {
       {showGarage && (
         <GarageDrawer
           selectedCar={selectedCar}
+          unlockedCars={activeUnlockedCars}
           customizations={customizations}
           upgrades={activeUpgradesMap}
           credits={activeCredits}
           upgradingKey={upgradingKey}
           upgradeError={upgradeError}
+          unlockingCarId={unlockingCarId}
+          unlockError={unlockError}
           onSelectCar={handleSelectCar}
+          onUnlockCar={handleUnlockCar}
           onUpdateCustomization={handleUpdateCustomization}
           onResetCustomization={handleResetCustomization}
           onPurchaseUpgrade={handlePurchaseUpgrade}
@@ -1599,6 +1821,10 @@ export default function App() {
           careerXp={activeCareerXp}
           stats={activeStats}
           missions={activeMissions}
+          isGrandmaster={activeIsGrandmaster}
+          unlockedCount={activeUnlockedCars.length}
+          totalCars={CAR_SPECS.length}
+          modeBestScores={activeModeBestScores}
           isGuest={!authUser}
           onOpenAuth={() => {
             setShowMissions(false);
@@ -1618,6 +1844,7 @@ export default function App() {
             selectedCar,
             customizations,
             upgrades: {},
+            unlockedCars: guestUnlockedCars,
           }}
           onClose={() => {
             setShowAuthModal(false);

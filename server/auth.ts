@@ -27,6 +27,7 @@ export interface AuthUser {
 
 export interface AuthenticatedRequest extends Request {
   user?: AuthUser;
+  dbUser?: DbUser;
   sessionIdHash?: string;
   authSource?: 'cookie' | 'bearer';
 }
@@ -282,17 +283,7 @@ export function extractBearerToken(req: Request): string | null {
 }
 
 async function resolveRequestAuth(req: AuthenticatedRequest): Promise<void> {
-  const cookieSession = extractSessionCookie(req);
-  if (cookieSession) {
-    const session = await verifySessionId(cookieSession);
-    if (session) {
-      req.user = session.user;
-      req.sessionIdHash = session.idHash;
-      req.authSource = 'cookie';
-      return;
-    }
-  }
-
+  // Check HMAC-signed Bearer token first (zero DB reads while active session is open in browser)
   const bearer = extractBearerToken(req);
   if (bearer) {
     const signedUser = verifyAuthToken(bearer);
@@ -301,9 +292,26 @@ async function resolveRequestAuth(req: AuthenticatedRequest): Promise<void> {
       req.authSource = 'bearer';
       return;
     }
+  }
+
+  // Persistent HttpOnly session cookie (used on reload restore and cookie-only clients)
+  const cookieSession = extractSessionCookie(req);
+  if (cookieSession) {
+    const session = await verifySessionId(cookieSession);
+    if (session) {
+      req.user = session.user;
+      req.dbUser = session.dbUser;
+      req.sessionIdHash = session.idHash;
+      req.authSource = 'cookie';
+      return;
+    }
+  }
+
+  if (bearer) {
     const session = await verifySessionId(bearer);
     if (session) {
       req.user = session.user;
+      req.dbUser = session.dbUser;
       req.sessionIdHash = session.idHash;
       req.authSource = 'bearer';
     }

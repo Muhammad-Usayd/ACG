@@ -23,6 +23,7 @@ import {
   RaceFeedItem,
   RunSettlementResult,
 } from '../game/types';
+import { DriverIdentity } from './DriverIdentity';
 
 interface GameHUDProps {
   hud: HudSnapshot;
@@ -615,12 +616,17 @@ export const GameHUD: React.FC<GameHUDProps> = ({
             {/* Global Leaderboard Submission Status */}
             {authUser ? (
               <div className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5 bg-[#0c0e12] border border-white/10 text-xs">
-                <span className={scoreError ? 'text-[#fca5a5]' : 'text-[#cbd5e1]'}>
-                  {scoreSaved
-                    ? `Score recorded for @${authUser.username}`
-                    : scoreError
-                      ? scoreError
-                      : 'Recording score...'}
+                <span className={`inline-flex items-center gap-1 flex-wrap ${scoreError ? 'text-[#fca5a5]' : 'text-[#cbd5e1]'}`}>
+                  {scoreSaved ? (
+                    <>
+                      <span>Score recorded for</span>
+                      <DriverIdentity username={authUser.username} compact nameClassName="font-semibold text-[#f5f2eb]" />
+                    </>
+                  ) : scoreError ? (
+                    scoreError
+                  ) : (
+                    'Recording score...'
+                  )}
                 </span>
                 <div className="flex items-center gap-3">
                   {!scoreSaved && scoreError && onRetrySaveScore && (

@@ -1,7 +1,9 @@
 import {
+  CAR_SPECS,
   CarCustomization,
   CarSpec,
   CarSpecId,
+  STARTER_CAR_IDS,
   VALID_CAR_IDS,
   getCarSpec,
   sanitizeCustomization,
@@ -128,11 +130,68 @@ export const CAREER_RANKS: CareerRankTier[] = [
   { id: 'apex_legend', title: 'Apex Legend', minXp: 25000, color: '#FACC15' },
 ];
 
-export function getCareerRankInfo(careerXp: number): {
+export const GRANDMASTER_RANK: CareerRankTier = {
+  id: 'grandmaster',
+  title: 'Grandmaster',
+  minXp: 0,
+  color: '#C084FC',
+};
+
+export interface ModeBestScores {
+  classic: number;
+  blitz: number;
+  endless: number;
+  hardcore: number;
+}
+
+export const EMPTY_MODE_BEST_SCORES: ModeBestScores = {
+  classic: 0,
+  blitz: 0,
+  endless: 0,
+  hardcore: 0,
+};
+
+export const GRANDMASTER_MODE_TARGETS: ModeBestScores = {
+  classic: 1_000_000,
+  blitz: 1_500_000,
+  endless: 1_000_000,
+  hardcore: 2_000_000,
+};
+
+export function hasMetGrandmasterScore(modeBestScores?: Partial<ModeBestScores> | null): boolean {
+  if (!modeBestScores) return false;
+  return (
+    Number(modeBestScores.classic ?? 0) >= GRANDMASTER_MODE_TARGETS.classic ||
+    Number(modeBestScores.blitz ?? 0) >= GRANDMASTER_MODE_TARGETS.blitz ||
+    Number(modeBestScores.endless ?? 0) >= GRANDMASTER_MODE_TARGETS.endless ||
+    Number(modeBestScores.hardcore ?? 0) >= GRANDMASTER_MODE_TARGETS.hardcore
+  );
+}
+
+export function isGrandmasterEligible(params: {
+  unlockedCount: number;
+  totalCars?: number;
+  modeBestScores?: Partial<ModeBestScores> | null;
+}): boolean {
+  const totalCars = params.totalCars ?? CAR_SPECS.length;
+  return params.unlockedCount >= totalCars && hasMetGrandmasterScore(params.modeBestScores);
+}
+
+export function isFounderUsername(username: string | undefined | null): boolean {
+  return typeof username === 'string' && username.trim().toLowerCase() === 'usayd';
+}
+
+export function getCareerRankInfo(
+  careerXp: number,
+  isGrandmaster = false
+): {
   current: CareerRankTier;
   next: CareerRankTier | null;
   progressPct: number;
 } {
+  if (isGrandmaster) {
+    return { current: GRANDMASTER_RANK, next: null, progressPct: 100 };
+  }
   const xp = Math.max(0, Math.floor(careerXp || 0));
   let idx = 0;
   for (let i = 0; i < CAREER_RANKS.length; i++) {
@@ -174,6 +233,7 @@ export interface CloudGarageState {
   selectedCar: CarSpecId;
   customizations: Record<string, CarCustomization>;
   upgrades: Record<string, CarUpgrades>;
+  unlockedCars: string[];
 }
 
 export function sanitizeGarageState(raw: unknown): CloudGarageState {
@@ -207,7 +267,20 @@ export function sanitizeGarageState(raw: unknown): CloudGarageState {
     }
   }
 
-  return { selectedCar, customizations, upgrades };
+  const unlockedSet = new Set<string>(STARTER_CAR_IDS);
+  if (Array.isArray(obj.unlockedCars)) {
+    for (const carId of obj.unlockedCars) {
+      if (typeof carId === 'string' && VALID_CAR_IDS.has(carId)) {
+        unlockedSet.add(carId);
+      }
+    }
+  }
+  // Preserve access to any car already selected, customized, or upgraded
+  if (VALID_CAR_IDS.has(selectedCar)) unlockedSet.add(selectedCar);
+  for (const carId of Object.keys(customizations)) unlockedSet.add(carId);
+  for (const carId of Object.keys(upgrades)) unlockedSet.add(carId);
+
+  return { selectedCar, customizations, upgrades, unlockedCars: Array.from(unlockedSet) };
 }
 
 export type MissionCadence = 'daily' | 'weekly';

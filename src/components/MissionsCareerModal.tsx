@@ -1,10 +1,14 @@
 import React, { useState } from 'react';
-import { X, Target, Award, CheckCircle2, Coins, ShieldAlert, Flame, Route, Trophy } from 'lucide-react';
+import { X, Target, Award, CheckCircle2, Coins, ShieldAlert, Flame, Route, Trophy, Crown } from 'lucide-react';
 import {
   CAREER_RANKS,
   DriverStats,
+  GRANDMASTER_MODE_TARGETS,
+  GRANDMASTER_RANK,
   MissionProgressView,
+  ModeBestScores,
   getCareerRankInfo,
+  hasMetGrandmasterScore,
 } from '../game/types';
 
 interface MissionsCareerModalProps {
@@ -12,6 +16,10 @@ interface MissionsCareerModalProps {
   careerXp: number;
   stats: DriverStats;
   missions: MissionProgressView[];
+  isGrandmaster: boolean;
+  unlockedCount: number;
+  totalCars: number;
+  modeBestScores: ModeBestScores;
   isGuest: boolean;
   onOpenAuth: () => void;
   onClose: () => void;
@@ -22,12 +30,18 @@ export const MissionsCareerModal: React.FC<MissionsCareerModalProps> = ({
   careerXp,
   stats,
   missions,
+  isGrandmaster,
+  unlockedCount,
+  totalCars,
+  modeBestScores,
   isGuest,
   onOpenAuth,
   onClose,
 }) => {
   const [tab, setTab] = useState<'missions' | 'career'>('missions');
-  const rankInfo = getCareerRankInfo(careerXp);
+  const rankInfo = getCareerRankInfo(careerXp, isGrandmaster);
+  const allCarsUnlocked = unlockedCount >= totalCars;
+  const anyScoreTargetMet = hasMetGrandmasterScore(modeBestScores);
   const dailyMissions = missions.filter((m) => m.cadence === 'daily');
   const weeklyMissions = missions.filter((m) => m.cadence === 'weekly');
 
@@ -272,6 +286,82 @@ export const MissionsCareerModal: React.FC<MissionsCareerModalProps> = ({
                   </div>
                   <div className="font-mono-num text-xl font-bold text-[#f5f2eb] mt-1">
                     {stats.bestScore.toLocaleString()}
+                  </div>
+                </div>
+              </div>
+
+              {/* Grandmaster Prestige Tier Card */}
+              <div
+                className={`p-3.5 border flex flex-col gap-2.5 ${
+                  isGrandmaster
+                    ? 'bg-[#C084FC]/15 border-[#C084FC]/60'
+                    : 'bg-[#0c0e12] border-[#C084FC]/30'
+                }`}
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <Crown className="w-4 h-4 text-[#C084FC] shrink-0" />
+                    <span className="font-display text-lg font-extrabold italic tracking-wide text-[#f5f2eb]">
+                      {GRANDMASTER_RANK.title}
+                    </span>
+                    <span className="text-[10px] font-bold uppercase tracking-wider text-[#C084FC]">
+                      Above Apex Legend
+                    </span>
+                  </div>
+                  <span
+                    className={`text-[10px] font-bold uppercase tracking-wider ${
+                      isGrandmaster ? 'text-[#10b981]' : 'text-[#94a3b8]'
+                    }`}
+                  >
+                    {isGrandmaster ? 'Unlocked' : 'Locked'}
+                  </span>
+                </div>
+
+                <div className="flex items-center justify-between gap-2 text-xs px-2.5 py-2 bg-[#12151d] border border-white/10">
+                  <span className="text-[#cbd5e1]">Unlock all garage vehicles</span>
+                  <span
+                    className={`font-mono-num font-bold ${
+                      allCarsUnlocked ? 'text-[#10b981]' : 'text-[#f59e0b]'
+                    }`}
+                  >
+                    {unlockedCount} / {totalCars}
+                  </span>
+                </div>
+
+                <div className="flex flex-col gap-1.5">
+                  <div className="flex items-center justify-between text-[10px] uppercase tracking-wider text-[#94a3b8]">
+                    <span>Reach any 1 solo score target</span>
+                    <span className={anyScoreTargetMet ? 'text-[#10b981] font-bold' : ''}>
+                      {anyScoreTargetMet ? 'Met' : 'Pending'}
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-2 gap-1.5 text-[11px]">
+                    {(
+                      [
+                        { id: 'classic', label: 'Classic', target: GRANDMASTER_MODE_TARGETS.classic },
+                        { id: 'blitz', label: 'Turbo Blitz', target: GRANDMASTER_MODE_TARGETS.blitz },
+                        { id: 'endless', label: 'Endless', target: GRANDMASTER_MODE_TARGETS.endless },
+                        { id: 'hardcore', label: 'Hardcore', target: GRANDMASTER_MODE_TARGETS.hardcore },
+                      ] as const
+                    ).map((item) => {
+                      const best = modeBestScores[item.id] ?? 0;
+                      const hit = best >= item.target;
+                      return (
+                        <div
+                          key={item.id}
+                          className={`px-2.5 py-1.5 border flex items-center justify-between gap-1 ${
+                            hit
+                              ? 'bg-[#10b981]/12 border-[#10b981]/40 text-[#6ee7b7]'
+                              : 'bg-[#12151d] border-white/10 text-[#94a3b8]'
+                          }`}
+                        >
+                          <span className="truncate">{item.label}</span>
+                          <span className="font-mono-num font-semibold shrink-0">
+                            {best.toLocaleString()} / {item.target / 1_000_000}M
+                          </span>
+                        </div>
+                      );
+                    })}
                   </div>
                 </div>
               </div>

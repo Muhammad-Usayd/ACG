@@ -6,6 +6,7 @@ import type {
   GhostReplay,
   GhostSample,
   MissionProgressView,
+  ModeBestScores,
   RunSettlementResult,
   SoloGameMode,
 } from './progression';
@@ -24,11 +25,14 @@ export {
   CAR_SPECS,
   PAINT_SWATCHES,
   SPOILER_OPTIONS,
+  STARTER_CAR_IDS,
   STRIPE_COLORS,
   STRIPE_OPTIONS,
   VALID_CAR_IDS,
   WHEEL_OPTIONS,
   getCarSpec,
+  getCarUnlockCost,
+  isStarterCar,
   sanitizeCustomization,
 } from './vehicles';
 
@@ -42,6 +46,7 @@ export type {
   MissionCadence,
   MissionDef,
   MissionProgressView,
+  ModeBestScores,
   RunSettlementResult,
   SoloGameMode,
   UpgradeKey,
@@ -50,6 +55,9 @@ export {
   CAREER_RANKS,
   DEFAULT_CAR_UPGRADES,
   EMPTY_DRIVER_STATS,
+  EMPTY_MODE_BEST_SCORES,
+  GRANDMASTER_MODE_TARGETS,
+  GRANDMASTER_RANK,
   MAX_UPGRADE_STAGE,
   MISSION_CATALOG,
   UPGRADE_COSTS,
@@ -61,6 +69,9 @@ export {
   getDailyPeriodKey,
   getNextUpgradeCost,
   getWeeklyPeriodKey,
+  hasMetGrandmasterScore,
+  isFounderUsername,
+  isGrandmasterEligible,
   sanitizeGarageState,
   sanitizeGhostSamples,
   sanitizeUpgrades,
@@ -115,6 +126,8 @@ export interface AuthUser {
   stats?: DriverStats;
   garage?: CloudGarageState;
   missions?: MissionProgressView[];
+  modeBestScores?: ModeBestScores;
+  isGrandmaster?: boolean;
 }
 
 export type BiomeId = 'canyon' | 'pine' | 'coast' | 'industrial';
@@ -342,6 +355,7 @@ export interface LeaderboardEntry {
   mode: 'solo' | 'multiplayer';
   gameMode: SoloGameMode;
   careerXp?: number;
+  isGrandmaster?: boolean;
   createdAt: number;
 }
 
