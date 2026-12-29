@@ -584,6 +584,16 @@ async function runSchemaInit(): Promise<void> {
     )
   `);
 
+  await client.execute(`
+    CREATE TABLE IF NOT EXISTS active_solo_runs (
+      user_id INTEGER PRIMARY KEY,
+      nonce TEXT NOT NULL,
+      started_at INTEGER NOT NULL DEFAULT 0,
+      expires_at INTEGER NOT NULL,
+      FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+    )
+  `);
+
   let currentVersion = 0;
   const metaRes = await client.execute({
     sql: 'SELECT value FROM schema_meta WHERE key = ?',
@@ -1427,6 +1437,55 @@ export async function releaseRunNonce(
   });
 }
 
+export async function upsertActiveSoloRun(
+  userId: number,
+  nonce: string,
+  startedAt: number,
+  expiresAt: number
+): Promise<void> {
+  const now = Date.now();
+  await client.execute({
+    sql: `INSERT INTO active_solo_runs (user_id, nonce, started_at, expires_at)
+          VALUES (?, ?, ?, ?)
+          ON CONFLICT(user_id) DO UPDATE SET
+            nonce = excluded.nonce,
+            started_at = excluded.started_at,
+            expires_at = excluded.expires_at
+          WHERE excluded.started_at >= active_solo_runs.started_at
+             OR active_solo_runs.expires_at <= ?`,
+    args: [userId, nonce, startedAt, expiresAt, now],
+  });
+}
+
+export async function getActiveSoloRun(
+  userId: number
+): Promise<{ nonce: string; startedAt: number; expiresAt: number } | null> {
+  const res = await client.execute({
+    sql: 'SELECT nonce, started_at, expires_at FROM active_solo_runs WHERE user_id = ? LIMIT 1',
+    args: [userId],
+  });
+  const row = res.rows[0];
+  if (!row) return null;
+  const nonce = typeof row.nonce === 'string' ? row.nonce : String(row.nonce ?? '');
+  const startedAt = Number(row.started_at ?? 0);
+  const expiresAt = Number(row.expires_at ?? 0);
+  if (!nonce || !Number.isFinite(expiresAt) || expiresAt <= Date.now()) {
+    return null;
+  }
+  return {
+    nonce,
+    startedAt: Number.isFinite(startedAt) ? startedAt : 0,
+    expiresAt,
+  };
+}
+
+export async function clearActiveSoloRun(userId: number): Promise<void> {
+  await client.execute({
+    sql: 'DELETE FROM active_solo_runs WHERE user_id = ?',
+    args: [userId],
+  });
+}
+
 export async function createSessionRecord(params: {
   idHash: string;
   userId: number;
@@ -1544,6 +1603,13 @@ export async function pruneOldRecords(now = Date.now()): Promise<void> {
         sql: `DELETE FROM used_run_tokens
               WHERE rowid IN (
                 SELECT rowid FROM used_run_tokens WHERE expires_at < ? LIMIT ?
+              )`,
+        args: [now, PRUNE_BATCH_LIMIT],
+      },
+      {
+        sql: `DELETE FROM active_solo_runs
+              WHERE user_id IN (
+                SELECT user_id FROM active_solo_runs WHERE expires_at <= ? LIMIT ?
               )`,
         args: [now, PRUNE_BATCH_LIMIT],
       },
