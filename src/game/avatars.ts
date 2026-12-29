@@ -64,6 +64,7 @@ export const VALID_AVATAR_PRESETS = new Set(AVATAR_PRESETS.map((a) => a.id));
 export const MAX_AVATAR_DATA_URL_LENGTH = 90_000;
 
 const SAFE_DATA_IMAGE_RE = /^data:image\/(png|jpeg|webp);base64,[A-Za-z0-9+/=]+$/;
+const SAFE_RELATIVE_AVATAR_URL_RE = /^\/api\/avatars\/[1-9]\d{0,11}(?:\?v=[A-Za-z0-9_-]{1,32})?$/;
 
 export function isValidAvatarValue(raw: unknown): boolean {
   if (raw === null || raw === undefined || raw === '') return true;
@@ -72,10 +73,14 @@ export function isValidAvatarValue(raw: unknown): boolean {
   return raw.length <= MAX_AVATAR_DATA_URL_LENGTH && SAFE_DATA_IMAGE_RE.test(raw);
 }
 
-export function resolveAvatarSrc(avatar?: string | null): string | null {
+export function resolveAvatarSrc(avatar?: string | null, apiBaseUrl = ''): string | null {
   if (!avatar) return null;
   const preset = AVATAR_PRESETS.find((p) => p.id === avatar);
   if (preset) return preset.dataUrl;
+  if (SAFE_RELATIVE_AVATAR_URL_RE.test(avatar)) {
+    const cleanBase = apiBaseUrl ? apiBaseUrl.replace(/\/$/, '') : '';
+    return `${cleanBase}${avatar}`;
+  }
   if (avatar.length <= MAX_AVATAR_DATA_URL_LENGTH && SAFE_DATA_IMAGE_RE.test(avatar)) {
     return avatar;
   }
@@ -99,6 +104,12 @@ export async function processUploadedAvatar(file: File): Promise<string> {
       el.src = objectUrl;
     });
 
+    const natW = img.naturalWidth || img.width;
+    const natH = img.naturalHeight || img.height;
+    if (natW < 1 || natH < 1 || natW > 4096 || natH > 4096) {
+      throw new Error('Image dimensions must be between 1×1 and 4096×4096 pixels.');
+    }
+
     const targetSize = 160;
     const canvas = document.createElement('canvas');
     canvas.width = targetSize;
@@ -108,9 +119,9 @@ export async function processUploadedAvatar(file: File): Promise<string> {
       throw new Error('Image processing is unavailable in this browser.');
     }
 
-    const side = Math.min(img.naturalWidth || img.width, img.naturalHeight || img.height);
-    const sx = Math.max(0, Math.floor(((img.naturalWidth || img.width) - side) / 2));
-    const sy = Math.max(0, Math.floor(((img.naturalHeight || img.height) - side) / 2));
+    const side = Math.min(natW, natH);
+    const sx = Math.max(0, Math.floor((natW - side) / 2));
+    const sy = Math.max(0, Math.floor((natH - side) / 2));
     ctx.drawImage(img, sx, sy, side, side, 0, 0, targetSize, targetSize);
 
     let dataUrl = canvas.toDataURL('image/webp', 0.85);

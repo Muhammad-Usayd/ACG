@@ -1,5 +1,6 @@
 import React from 'react';
 import { User } from 'lucide-react';
+import { API_URL } from '../api';
 import { resolveAvatarSrc } from '../game/avatars';
 
 interface DriverAvatarProps {
@@ -15,7 +16,7 @@ export const DriverAvatar: React.FC<DriverAvatarProps> = ({
   sizeClass = 'w-6 h-6',
   iconClass = 'w-3.5 h-3.5 text-[#10b981]',
 }) => {
-  const src = resolveAvatarSrc(avatar);
+  const src = resolveAvatarSrc(avatar, API_URL);
 
   if (src) {
     return (

@@ -1,7 +1,6 @@
-// src/components/ProfileModal.tsx
 import React, { useRef, useState } from 'react';
 import { X, Save, Eye, EyeOff, Upload, Trash2, User } from 'lucide-react';
-import { API_URL, apiFetch } from '../api';
+import { API_URL, apiFetch, readJsonResponse } from '../api';
 import {
   AVATAR_PRESETS,
   processUploadedAvatar,
@@ -14,7 +13,22 @@ interface ProfileModalProps {
   authToken: string;
   authUser: AuthUser;
   onClose: () => void;
-  onUpdated: (token: string, user: AuthUser, sessionId?: string) => void;
+  onUpdated: (token: string, user: AuthUser) => void;
+}
+
+function getPasswordStrength(pw: string): { label: string; score: number; color: string } {
+  if (!pw) return { label: '', score: 0, color: 'bg-white/10' };
+  let score = 0;
+  if (pw.length >= 10) score += 1;
+  if (pw.length >= 14) score += 1;
+  if (/[a-z]/.test(pw) && /[A-Z]/.test(pw)) score += 1;
+  if (/\d/.test(pw) || /[^a-zA-Z0-9]/.test(pw)) score += 1;
+  if (/^(.)\1+$/.test(pw)) score = 0;
+
+  if (score <= 1) return { label: 'Weak', score: 1, color: 'bg-[#ef4444]' };
+  if (score === 2) return { label: 'Fair', score: 2, color: 'bg-[#f59e0b]' };
+  if (score === 3) return { label: 'Good', score: 3, color: 'bg-[#38bdf8]' };
+  return { label: 'Strong', score: 4, color: 'bg-[#10b981]' };
 }
 
 export const ProfileModal: React.FC<ProfileModalProps> = ({
@@ -25,6 +39,7 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
 }) => {
   const [username, setUsername] = useState(authUser.username);
   const [selectedAvatar, setSelectedAvatar] = useState<string | null>(authUser.avatar ?? null);
+  const [avatarDirty, setAvatarDirty] = useState(false);
   const [avatarError, setAvatarError] = useState<string | null>(null);
 
   const [changePassword, setChangePassword] = useState(false);
@@ -39,7 +54,8 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
   const [submitting, setSubmitting] = useState(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
-  const previewAvatarSrc = resolveAvatarSrc(selectedAvatar);
+  const previewAvatarSrc = resolveAvatarSrc(selectedAvatar, API_URL);
+  const strength = getPasswordStrength(newPassword);
 
   const handleFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -49,6 +65,7 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
     try {
       const dataUrl = await processUploadedAvatar(file);
       setSelectedAvatar(dataUrl);
+      setAvatarDirty(true);
     } catch (err) {
       setAvatarError(err instanceof Error ? err.message : 'Unable to load image.');
     }
@@ -69,8 +86,12 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
         setError('Enter your current password to set a new password.');
         return;
       }
-      if (newPassword.length < 6) {
-        setError('New password must be at least 6 characters.');
+      if (newPassword.length < 10 || newPassword.length > 72) {
+        setError('New password must be 10–72 characters.');
+        return;
+      }
+      if (/^(.)\1+$/.test(newPassword)) {
+        setError('New password cannot repeat a single character.');
         return;
       }
       if (newPassword !== confirmPassword) {
@@ -83,8 +104,10 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
     try {
       const payload: Record<string, unknown> = {
         username: trimmedUser,
-        avatar: selectedAvatar,
       };
+      if (avatarDirty) {
+        payload.avatar = selectedAvatar;
+      }
       if (changePassword && newPassword.length > 0) {
         payload.currentPassword = currentPassword;
         payload.newPassword = newPassword;
@@ -99,21 +122,17 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
         body: JSON.stringify(payload),
       });
 
-      const rawText = await res.text();
-      let data: { token?: string; sessionId?: string; user?: AuthUser; error?: string } = {};
-      if (rawText) {
-        try {
-          data = JSON.parse(rawText) as typeof data;
-        } catch {
-          // Non-JSON error response (e.g. proxy 502 HTML)
-        }
-      }
+      const data = await readJsonResponse<{
+        token: string;
+        user: AuthUser;
+        error: string;
+      }>(res);
       if (!res.ok || !data.token || !data.user) {
         setError(data.error ?? `Could not update profile (HTTP ${res.status}).`);
         return;
       }
 
-      onUpdated(data.token, data.user, data.sessionId);
+      onUpdated(data.token, data.user);
     } catch {
       setError('Network error while connecting to server.');
     } finally {
@@ -151,7 +170,6 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
         </div>
 
         <form onSubmit={handleSubmit} className="flex flex-col gap-4">
-          {/* Profile Picture Editor */}
           <div className="flex flex-col gap-2.5 p-3.5 bg-[#0c0e12] border border-white/12">
             <div className="flex items-center justify-between gap-3">
               <span className="text-xs font-medium text-[#cbd5e1]">Profile Picture</span>
@@ -160,6 +178,7 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
                   type="button"
                   onClick={() => {
                     setSelectedAvatar(null);
+                    setAvatarDirty(true);
                     setAvatarError(null);
                   }}
                   className="text-[11px] text-[#94a3b8] hover:text-[#f5f2eb] flex items-center gap-1 cursor-pointer"
@@ -215,6 +234,7 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
                     onClick={() => {
                       setAvatarError(null);
                       setSelectedAvatar(active ? null : preset.id);
+                      setAvatarDirty(true);
                     }}
                     title={preset.label}
                     aria-label={`Select ${preset.label} profile picture`}
@@ -256,7 +276,6 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
             />
           </label>
 
-          {/* Optional Password Change Toggle */}
           <div className="flex flex-col gap-3 border-t border-white/10 pt-3">
             <button
               type="button"
@@ -307,7 +326,7 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
                       type={showNewPassword ? 'text' : 'password'}
                       value={newPassword}
                       onChange={(e) => setNewPassword(e.target.value)}
-                      placeholder="Minimum 6 characters"
+                      placeholder="Minimum 10 characters"
                       autoComplete="new-password"
                       maxLength={72}
                       className="w-full h-11 pl-3.5 pr-11 bg-[#0c0e12] border border-white/15 text-[#f5f2eb] text-sm focus:outline-none focus:border-[#e63946]"
@@ -320,6 +339,22 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
                     >
                       {showNewPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
                     </button>
+                  </div>
+                  <div className="flex flex-col gap-1 pt-0.5">
+                    <div className="flex gap-1" aria-hidden="true">
+                      {[1, 2, 3, 4].map((step) => (
+                        <span
+                          key={step}
+                          className={`h-1 flex-1 transition-colors ${
+                            step <= strength.score ? strength.color : 'bg-white/10'
+                          }`}
+                        />
+                      ))}
+                    </div>
+                    <div className="flex items-center justify-between text-[10px] text-[#94a3b8]">
+                      <span>10–72 characters. Mix letters and numbers for a stronger password.</span>
+                      {strength.label && <span className="font-semibold text-[#cbd5e1]">{strength.label}</span>}
+                    </div>
                   </div>
                 </label>
 

@@ -220,6 +220,57 @@ export const MultiplayerModal: React.FC<MultiplayerModalProps> = ({
     );
   }
 
+  if (room && room.status === 'RACING') {
+    const modeLabel = SOLO_GAME_MODES.find((m) => m.id === room.gameMode)?.label ?? 'Classic';
+    const sortedPlayers = [...room.players].sort((a, b) => b.distanceKm - a.distanceKm);
+    return (
+      <div className="fixed inset-0 z-30 flex items-center justify-center bg-[#090b10]/88 p-4 sm:p-6 overflow-y-auto">
+        <div className="w-full max-w-xl bg-[#12151d] border border-white/15 p-5 sm:p-7 flex flex-col gap-4 my-auto">
+          <div className="flex items-start justify-between gap-4">
+            <div>
+              <span className="text-[11px] font-medium tracking-[0.16em] text-[#f59e0b] uppercase">
+                Room {room.code} · {modeLabel} · Race In Progress
+              </span>
+              <h2 className="font-display text-3xl sm:text-4xl font-extrabold italic tracking-tight text-[#f5f2eb] mt-1">
+                Live Race
+              </h2>
+            </div>
+            <button
+              type="button"
+              onClick={onLeaveRoom}
+              className="min-h-[44px] px-3.5 border border-white/15 bg-[#181c26] text-xs font-medium text-[#cbd5e1] hover:text-white flex items-center gap-1.5 cursor-pointer shrink-0"
+            >
+              <LogOut className="w-4 h-4" />
+              <span>Leave</span>
+            </button>
+          </div>
+          {wsError && (
+            <div className="text-xs text-[#fde68a] bg-[#f59e0b]/15 border border-[#f59e0b]/40 px-3 py-2">
+              {wsError}
+            </div>
+          )}
+          <div className="flex flex-col gap-2">
+            {sortedPlayers.map((p, idx) => (
+              <div
+                key={p.userId}
+                className="px-3.5 py-2.5 bg-[#0c0e12] border border-white/10 flex items-center justify-between gap-3"
+              >
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <span className="font-mono-num text-sm font-bold text-[#94a3b8] w-6">#{idx + 1}</span>
+                  <DriverAvatar avatar={p.avatar} username={p.username} sizeClass="w-7 h-7" />
+                  <DriverIdentity username={p.username} isFounder={p.isFounder} compact />
+                </div>
+                <span className="font-mono-num text-xs text-[#cbd5e1] shrink-0">
+                  {p.distanceKm.toFixed(2)} km · {p.score.toLocaleString()} pts
+                </span>
+              </div>
+            ))}
+          </div>
+        </div>
+      </div>
+    );
+  }
+
   if (room && room.status === 'LOBBY') {
     const modeLabel = SOLO_GAME_MODES.find((m) => m.id === room.gameMode)?.label ?? 'Classic';
     return (
@@ -291,7 +342,7 @@ export const MultiplayerModal: React.FC<MultiplayerModalProps> = ({
               </div>
               <div className="text-[11px] text-[#94a3b8] truncate">
                 {room.isPublic && room.players.length < 2
-                  ? 'Waiting for drivers to join — or launch solo/with friends via code '
+                  ? 'Waiting for at least 2 drivers to join — share code '
                   : 'Share room code '}
                 <strong className="font-mono-num text-[#f59e0b]">{room.code}</strong>
                 {!room.isPublic ? ' or copy the direct invite link.' : '.'}
@@ -382,13 +433,14 @@ export const MultiplayerModal: React.FC<MultiplayerModalProps> = ({
                   {room.isPublic && room.players.length >= 2
                     ? 'Auto-launching shortly or click Start Race now.'
                     : room.players.length < 2
-                      ? 'Share the invite link to race friends, or launch now.'
+                      ? 'At least 2 drivers are required to start — share the invite link.'
                       : 'All players share the same curving highway seed.'}
                 </span>
                 <button
                   type="button"
                   onClick={onStartRace}
-                  className="min-h-[48px] px-7 bg-[#e63946] hover:bg-[#dc2626] text-[#f5f2eb] font-display text-xl font-bold tracking-wider uppercase flex items-center gap-2 cursor-pointer whitespace-nowrap"
+                  disabled={room.players.length < 2}
+                  className="min-h-[48px] px-7 bg-[#e63946] hover:bg-[#dc2626] disabled:bg-[#3f2026] disabled:text-[#f5f2eb]/50 disabled:cursor-not-allowed text-[#f5f2eb] font-display text-xl font-bold tracking-wider uppercase flex items-center gap-2 cursor-pointer whitespace-nowrap"
                 >
                   <Play className="w-4 h-4 fill-current" />
                   <span>Start Race</span>

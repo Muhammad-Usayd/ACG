@@ -152,10 +152,10 @@ export const EMPTY_MODE_BEST_SCORES: ModeBestScores = {
 };
 
 export const GRANDMASTER_MODE_TARGETS: ModeBestScores = {
-  classic: 1_000_000,
-  blitz: 1_500_000,
-  endless: 1_000_000,
-  hardcore: 2_000_000,
+  classic: 750_000,
+  blitz: 1_150_000,
+  endless: 2_000_000,
+  hardcore: 1_250_000,
 };
 
 export function hasMetGrandmasterScore(modeBestScores?: Partial<ModeBestScores> | null): boolean {
@@ -417,10 +417,98 @@ export interface GhostReplay {
   samples: GhostSample[];
 }
 
+export const MAX_GHOST_SAMPLES = 720;
+
+export function getHardcoreAwareMaxArmor(baseMaxArmor: number, gameMode: SoloGameMode): number {
+  return gameMode === 'hardcore' ? 1 : Math.max(1, Math.floor(baseMaxArmor));
+}
+
+export function downsampleGhostSamples(
+  samples: GhostSample[],
+  maxSamples = MAX_GHOST_SAMPLES
+): GhostSample[] {
+  if (samples.length < maxSamples) return samples;
+  const next: GhostSample[] = [];
+  for (let i = 0; i < samples.length; i += 2) {
+    next.push(samples[i]);
+  }
+  return next;
+}
+
+export function recordGhostSample(
+  samples: GhostSample[],
+  rawSample: GhostSample,
+  intervalSec: number,
+  maxSamples = MAX_GHOST_SAMPLES
+): { intervalSec: number } {
+  let nextInterval = intervalSec;
+  if (samples.length >= maxSamples) {
+    const compacted = downsampleGhostSamples(samples, maxSamples);
+    samples.length = 0;
+    samples.push(...compacted);
+    nextInterval = intervalSec * 2;
+  }
+
+  const prev = samples.length > 0 ? samples[samples.length - 1] : null;
+  const t = Number(Math.max(0, Math.min(36000, rawSample.t)).toFixed(2));
+  const d = Number(Math.max(0, Math.min(5000, rawSample.d)).toFixed(4));
+  const x = Number(Math.max(-1.0, Math.min(1.0, rawSample.x)).toFixed(3));
+  const safeT = prev ? Math.max(prev.t, t) : t;
+  const safeD = prev ? Math.max(prev.d, d) : d;
+
+  samples.push({
+    t: safeT,
+    d: safeD,
+    x,
+    n: rawSample.n ? true : undefined,
+  });
+
+  return { intervalSec: nextInterval };
+}
+
+export function finalizeGhostSamples(
+  samples: GhostSample[],
+  rawEnd: GhostSample,
+  maxSamples = MAX_GHOST_SAMPLES
+): void {
+  const t = Number(Math.max(0, Math.min(36000, rawEnd.t)).toFixed(2));
+  const d = Number(Math.max(0, Math.min(5000, rawEnd.d)).toFixed(4));
+  const x = Number(Math.max(-1.0, Math.min(1.0, rawEnd.x)).toFixed(3));
+
+  if (samples.length === 0) {
+    samples.push({ t, d, x, n: rawEnd.n ? true : undefined });
+    return;
+  }
+
+  const isAtCap = samples.length >= maxSamples;
+  const compareIdx = isAtCap ? samples.length - 2 : samples.length - 1;
+  const prev = compareIdx >= 0 ? samples[compareIdx] : null;
+  const last = samples[samples.length - 1];
+
+  const safeT = prev ? Math.max(prev.t, last.t, t) : Math.max(last.t, t);
+  const safeD = prev ? Math.max(prev.d, last.d, d) : Math.max(last.d, d);
+  const endSample: GhostSample = {
+    t: safeT,
+    d: safeD,
+    x,
+    n: rawEnd.n ? true : undefined,
+  };
+
+  if (isAtCap) {
+    samples[samples.length - 1] = endSample;
+    return;
+  }
+
+  if (safeT === last.t && safeD === last.d && samples.length >= 4) {
+    return;
+  }
+  samples.push(endSample);
+}
+
 export function sanitizeGhostSamples(raw: unknown): GhostSample[] {
   if (!Array.isArray(raw)) return [];
   const cleaned: GhostSample[] = [];
-  const limit = Math.min(raw.length, 720); // up to 3 minutes at 4Hz
+  const limit = Math.min(raw.length, MAX_GHOST_SAMPLES); // compact cap via dynamic downsampling
   for (let i = 0; i < limit; i++) {
     const item = raw[i];
     if (!item || typeof item !== 'object') continue;
@@ -432,7 +520,7 @@ export function sanitizeGhostSamples(raw: unknown): GhostSample[] {
     cleaned.push({
       t: Number(Math.max(0, Math.min(36000, t)).toFixed(2)),
       d: Number(Math.max(0, Math.min(5000, d)).toFixed(4)),
-      x: Number(Math.max(-1.1, Math.min(1.1, x)).toFixed(3)),
+      x: Number(Math.max(-1.0, Math.min(1.0, x)).toFixed(3)),
       n: obj.n ? true : undefined,
     });
   }

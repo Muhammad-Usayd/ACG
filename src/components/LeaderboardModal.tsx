@@ -1,10 +1,9 @@
 import React, { useEffect, useState } from 'react';
 import { X, Trophy } from 'lucide-react';
-import { API_URL, apiFetch } from '../api';
+import { API_URL, apiFetch, readJsonResponse } from '../api';
 import {
   AuthUser,
   CAR_CLASSES,
-  CarSpecId,
   LeaderboardEntry,
   SOLO_GAME_MODES,
   getCarSpec,
@@ -16,7 +15,6 @@ import { DriverIdentity } from './DriverIdentity';
 interface LeaderboardModalProps {
   authToken: string | null;
   authUser: AuthUser | null;
-  selectedCar: CarSpecId;
   initialModeFilter?: string;
   refreshKey?: number;
   onClose: () => void;
@@ -46,7 +44,6 @@ function formatEntryMode(entry: LeaderboardEntry): string {
 export const LeaderboardModal: React.FC<LeaderboardModalProps> = ({
   authToken,
   authUser,
-  selectedCar: _selectedCar,
   initialModeFilter = 'all',
   refreshKey = 0,
   onClose,
@@ -74,20 +71,12 @@ export const LeaderboardModal: React.FC<LeaderboardModalProps> = ({
           categoryFilter
         )}&mode=${encodeURIComponent(modeFilter)}`;
         const res = await apiFetch(url, { headers });
-        const rawText = await res.text();
-        let data: {
-          entries?: LeaderboardEntry[];
-          myEntry?: LeaderboardEntry | null;
-          totalPlayers?: number;
-          error?: string;
-        } = {};
-        if (rawText) {
-          try {
-            data = JSON.parse(rawText) as typeof data;
-          } catch {
-            // Non-JSON response handled below
-          }
-        }
+        const data = await readJsonResponse<{
+          entries: LeaderboardEntry[];
+          myEntry: LeaderboardEntry | null;
+          totalPlayers: number;
+          error: string;
+        }>(res);
         if (!res.ok || !Array.isArray(data.entries)) {
           throw new Error(data.error || 'Failed to load leaderboard');
         }
@@ -146,7 +135,6 @@ export const LeaderboardModal: React.FC<LeaderboardModalProps> = ({
           </button>
         </div>
 
-        {/* Game Mode Tabs */}
         <div className="flex items-center gap-1 p-1 bg-[#0c0e12] border border-white/10 overflow-x-auto">
           {MODE_FILTER_TABS.map((tab) => {
             const active = modeFilter === tab.id;
@@ -167,7 +155,6 @@ export const LeaderboardModal: React.FC<LeaderboardModalProps> = ({
           })}
         </div>
 
-        {/* Vehicle Category Tabs (All Cars + 5 Classes) */}
         <div className="grid grid-cols-3 sm:grid-cols-6 gap-1 p-1 bg-[#0c0e12] border border-white/10">
           {CATEGORY_FILTER_TABS.map((tab) => {
             const active = categoryFilter === tab.id;
@@ -188,7 +175,6 @@ export const LeaderboardModal: React.FC<LeaderboardModalProps> = ({
           })}
         </div>
 
-        {/* Personal Rank Strip */}
         {authUser ? (
           <div className="px-4 py-3 bg-[#181c26] border border-white/10 flex flex-wrap items-center justify-between gap-3 text-sm">
             <div className="flex items-center gap-2">
@@ -236,7 +222,6 @@ export const LeaderboardModal: React.FC<LeaderboardModalProps> = ({
           </div>
         )}
 
-        {/* Single Ranked Standings Table for Selected Category */}
         <div className="overflow-y-auto flex-1 min-h-[240px]">
           {loading ? (
             <div className="border border-white/10 bg-[#0c0e12] p-10 text-center text-sm text-[#94a3b8]">

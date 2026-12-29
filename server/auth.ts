@@ -9,22 +9,31 @@ import {
   pruneExpiredSessions,
   touchSessionRecord,
 } from './db.ts';
-import { type CarUpgrades, type SoloGameMode, computeUpgradedSpec } from '../src/game/progression.ts';
+import {
+  type CarUpgrades,
+  type GhostSample,
+  type SoloGameMode,
+  VALID_GAME_MODES,
+  computeUpgradedSpec,
+} from '../src/game/progression.ts';
 import { getCarSpec } from '../src/game/vehicles.ts';
 
 function resolveSessionSecret(): string {
   const configured = process.env.SESSION_SECRET?.trim();
   if (configured && configured.length > 0) {
-    if (process.env.NODE_ENV === 'production' && configured.length < 32) {
-      console.error(
-        'CRITICAL: SESSION_SECRET is shorter than 32 characters in production. Use a long random string.'
-      );
+    if (process.env.NODE_ENV === 'production') {
+      const uniqueChars = new Set(configured).size;
+      if (configured.length < 32 || uniqueChars < 8) {
+        throw new Error(
+          'CRITICAL: SESSION_SECRET must be at least 32 high-entropy characters in production.'
+        );
+      }
     }
     return configured;
   }
   if (process.env.NODE_ENV === 'production') {
     throw new Error(
-      'CRITICAL: SESSION_SECRET environment variable must be set in production so tokens survive restarts.'
+      'CRITICAL: SESSION_SECRET environment variable must be set in production.'
     );
   }
   return crypto.randomBytes(32).toString('hex');
@@ -40,17 +49,33 @@ const RUN_TOKEN_SECRET = crypto
 export const SESSION_COOKIE_NAME = 'redline_session';
 export const SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 const SESSION_RENEW_THRESHOLD_MS = 24 * 60 * 60 * 1000;
-const TOKEN_TTL_MS = 7 * 24 * 60 * 60 * 1000;
-const DEFAULT_ALLOWED_ORIGIN = 'https://usaydzwebgame.netlify.app';
+const TOKEN_TTL_MS = 24 * 60 * 60 * 1000; // 24h; renewed from HttpOnly DB session on /api/auth/me
+
+const DEFAULT_ALLOWED_ORIGINS = [
+  'https://usaydzwebgame.abasthan.app',
+  'https://usaydzwebgame.netlify.app',
+];
 const LOCALHOST_ORIGIN_RE = /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i;
 
-const TOKEN_VERSION_CACHE_TTL_MS = 15_000;
+const TOKEN_VERSION_CACHE_TTL_MS = 5_000;
 const TOKEN_VERSION_CACHE_MAX_ENTRIES = 1_000;
 
 export const MIN_RUN_DURATION_MS = 1_500;
-export const MAX_RUN_DURATION_MS = 4 * 60 * 60 * 1000;
+export const MAX_RUN_DURATION_MS = 2 * 60 * 60 * 1000; // 2h cap for endless mode
+const MODE_MAX_RUN_DURATION_MS: Record<SoloGameMode, number> = {
+  classic: 30 * 60 * 1000,
+  blitz: 20 * 60 * 1000,
+  hardcore: 25 * 60 * 1000,
+  endless: MAX_RUN_DURATION_MS,
+};
+
 const SECTOR_LENGTH_KM = 1.15;
 const ARCADE_DISTANCE_SCALE = 2.1;
+
+export const MAX_GHOST_SAMPLES = 720;
+const GHOST_TIME_BUFFER_SEC = 3;
+const GHOST_FINAL_DISTANCE_TOLERANCE_KM = 0.15;
+const GHOST_STEP_ROUNDING_TOLERANCE_KM = 0.006;
 
 const SCRYPT_KEY_LEN = 64;
 const SCRYPT_OPTIONS: crypto.ScryptOptions = {
@@ -58,6 +83,70 @@ const SCRYPT_OPTIONS: crypto.ScryptOptions = {
   r: 8,
   p: 1,
 };
+const MAX_CONCURRENT_SCRYPT = 8;
+const MAX_SCRYPT_QUEUE = 24;
+
+let activeScryptCount = 0;
+const scryptWaitQueue: Array<() => void> = [];
+
+export class ScryptBusyError extends Error {
+  status = 503;
+  constructor() {
+    super('Authentication service is busy. Please try again shortly.');
+    this.name = 'ScryptBusyError';
+  }
+}
+
+function acquireScryptSlot(): Promise<void> {
+  if (activeScryptCount < MAX_CONCURRENT_SCRYPT) {
+    activeScryptCount += 1;
+    return Promise.resolve();
+  }
+  if (scryptWaitQueue.length >= MAX_SCRYPT_QUEUE) {
+    return Promise.reject(new ScryptBusyError());
+  }
+  return new Promise((resolve) => {
+    scryptWaitQueue.push(() => {
+      activeScryptCount += 1;
+      resolve();
+    });
+  });
+}
+
+function releaseScryptSlot(): void {
+  activeScryptCount = Math.max(0, activeScryptCount - 1);
+  const next = scryptWaitQueue.shift();
+  if (next) {
+    next();
+  }
+}
+
+const COMMON_WEAK_PASSWORDS = new Set([
+  '1234567890',
+  '0123456789',
+  '12345678901',
+  '123456789012',
+  'password12',
+  'password123',
+  'password1234',
+  'qwerty1234',
+  'qwertyuiop',
+  'letmein123',
+  'admin12345',
+  'redlinerun',
+  'redlinerunner',
+  'aaaaaaaaaa',
+]);
+
+let cachedDummyHash: string | null = null;
+function getDummyPasswordHash(): string {
+  if (!cachedDummyHash) {
+    const salt = crypto.randomBytes(16).toString('hex');
+    const derived = crypto.scryptSync('redline-timing-dummy-value', salt, SCRYPT_KEY_LEN, SCRYPT_OPTIONS);
+    cachedDummyHash = `${salt}:${derived.toString('hex')}`;
+  }
+  return cachedDummyHash;
+}
 
 const tokenVersionCache = new Map<number, { version: number; expiresAt: number }>();
 
@@ -81,23 +170,93 @@ export interface RunTokenPayload {
   mode: SoloGameMode;
   mp: boolean;
   room?: string;
+  matchId?: string;
   iat: number;
   nonce: string;
 }
 
-function scryptAsync(password: string, salt: string, keyLen: number): Promise<Buffer> {
-  return new Promise((resolve, reject) => {
-    crypto.scrypt(password, salt, keyLen, SCRYPT_OPTIONS, (err, derivedKey) => {
-      if (err) {
-        reject(err);
-        return;
-      }
-      resolve(derivedKey as Buffer);
-    });
-  });
+/**
+ * Fixed per-mode maximum run duration derived solely from the server-signed token mode.
+ * Never trusts client-supplied sector counts.
+ */
+export function getMaxRunDurationMs(gameMode: SoloGameMode): number {
+  return MODE_MAX_RUN_DURATION_MS[gameMode] ?? MODE_MAX_RUN_DURATION_MS.classic;
 }
 
-function normalizeOrigin(raw: string): string | null {
+export function resolveTrustProxySetting(): boolean | number | string {
+  const raw = process.env.TRUST_PROXY?.trim();
+  if (!raw || raw === '0' || raw.toLowerCase() === 'false') {
+    return false;
+  }
+  if (raw.toLowerCase() === 'true') {
+    return 1;
+  }
+  if (/^\d+$/.test(raw)) {
+    const hops = Number(raw);
+    return hops > 0 ? Math.min(hops, 10) : false;
+  }
+  return raw;
+}
+
+export function getClientIpFromRequest(req: {
+  headers: Record<string, string | string[] | undefined>;
+  socket?: { remoteAddress?: string };
+}): string {
+  const remote = req.socket?.remoteAddress || 'unknown';
+  const trustProxy = resolveTrustProxySetting();
+  if (trustProxy === false) {
+    return remote;
+  }
+
+  const rawXff = req.headers['x-forwarded-for'];
+  const xffStr = Array.isArray(rawXff) ? rawXff.join(',') : rawXff;
+  if (typeof xffStr !== 'string' || xffStr.trim().length === 0) {
+    return remote;
+  }
+
+  const parts = xffStr
+    .split(',')
+    .map((p) => p.trim())
+    .filter(Boolean);
+  if (parts.length === 0) {
+    return remote;
+  }
+
+  if (typeof trustProxy === 'number') {
+    const idx = Math.max(0, parts.length - trustProxy);
+    return parts[idx];
+  }
+
+  // Named/subnet trust proxy mode: trust right-most forwarded hop only when direct peer is loopback/private
+  const normalizedRemote = remote.replace(/^::ffff:/, '');
+  const isLocalProxy =
+    normalizedRemote === '127.0.0.1' ||
+    normalizedRemote === '::1' ||
+    normalizedRemote.startsWith('10.') ||
+    normalizedRemote.startsWith('192.168.') ||
+    /^172\.(1[6-9]|2\d|3[0-1])\./.test(normalizedRemote);
+
+  return isLocalProxy ? parts[parts.length - 1] : remote;
+}
+
+async function scryptAsync(password: string, salt: string, keyLen: number): Promise<Buffer> {
+  await acquireScryptSlot();
+  try {
+    return await new Promise<Buffer>((resolve, reject) => {
+      crypto.scrypt(password, salt, keyLen, SCRYPT_OPTIONS, (err, derivedKey) => {
+        if (err) {
+          reject(err);
+          return;
+        }
+        resolve(derivedKey as Buffer);
+      });
+    });
+  } finally {
+    releaseScryptSlot();
+  }
+}
+
+export function normalizeOrigin(raw: string): string | null {
   const trimmed = raw.trim().replace(/\/$/, '');
   if (!trimmed) return null;
   try {
@@ -113,21 +272,30 @@ function normalizeOrigin(raw: string): string | null {
 
 export function buildAllowedOrigins(): Set<string> {
   const raw = process.env.ALLOWED_ORIGINS?.trim();
-  const list = raw ? raw.split(',') : [DEFAULT_ALLOWED_ORIGIN];
+  const isProd = process.env.NODE_ENV === 'production';
   const origins = new Set<string>();
-  for (const item of list) {
-    const normalized = normalizeOrigin(item);
-    if (normalized) {
-      origins.add(normalized);
+
+  if (raw) {
+    // Honor explicit ALLOWED_ORIGINS override without force-adding hardcoded defaults.
+    for (const item of raw.split(',')) {
+      const normalized = normalizeOrigin(item);
+      if (normalized && (!isProd || normalized.startsWith('https://'))) {
+        origins.add(normalized);
+      }
+    }
+  } else {
+    for (const item of DEFAULT_ALLOWED_ORIGINS) {
+      const normalized = normalizeOrigin(item);
+      if (normalized) {
+        origins.add(normalized);
+      }
     }
   }
+
   const appUrl = process.env.APP_URL?.trim();
   if (appUrl) {
     const normalizedAppUrl = normalizeOrigin(appUrl);
-    if (
-      normalizedAppUrl &&
-      (process.env.NODE_ENV !== 'production' || normalizedAppUrl.startsWith('https://'))
-    ) {
+    if (normalizedAppUrl && (!isProd || normalizedAppUrl.startsWith('https://'))) {
       origins.add(normalizedAppUrl);
     }
   }
@@ -137,9 +305,10 @@ export function buildAllowedOrigins(): Set<string> {
 export function isOriginAllowed(
   originHeader: string | undefined,
   hostHeader: string | undefined,
-  allowedOrigins: Set<string>
+  allowedOrigins: Set<string>,
+  isSecureReq?: boolean
 ): boolean {
-  const isDev = process.env.NODE_ENV !== 'production';
+  const isProd = process.env.NODE_ENV === 'production';
   if (typeof originHeader !== 'string' || originHeader.trim().length === 0) {
     return false;
   }
@@ -149,23 +318,25 @@ export function isOriginAllowed(
     return false;
   }
 
+  // Never trust plaintext http:// origins in production.
+  if (isProd && !normalizedOrigin.startsWith('https://')) {
+    return false;
+  }
+
   if (allowedOrigins.has(normalizedOrigin)) {
     return true;
   }
-  if (isDev && LOCALHOST_ORIGIN_RE.test(normalizedOrigin)) {
+  if (!isProd && LOCALHOST_ORIGIN_RE.test(normalizedOrigin)) {
     return true;
   }
 
-  // Only compare against the direct Host header; never trust spoofable X-Forwarded-Host.
+  // Compare full origin (scheme + host + port), never bare Host alone.
   const rawHost = typeof hostHeader === 'string' ? hostHeader.trim() : '';
-  if (rawHost && !rawHost.includes(',') && !/\s/.test(rawHost)) {
-    try {
-      const parsed = new URL(normalizedOrigin);
-      if (parsed.host.toLowerCase() === rawHost.toLowerCase()) {
-        return true;
-      }
-    } catch {
-      return false;
+  if (rawHost && !rawHost.includes(',') && !/\s/.test(rawHost) && !rawHost.includes('/')) {
+    const expectedProto = isProd ? 'https:' : isSecureReq ? 'https:' : 'http:';
+    const expectedOrigin = normalizeOrigin(`${expectedProto}//${rawHost}`);
+    if (expectedOrigin && normalizedOrigin.toLowerCase() === expectedOrigin.toLowerCase()) {
+      return true;
     }
   }
 
@@ -188,14 +359,28 @@ export function validateUsername(
   return { ok: true, username: trimmed };
 }
 
+/**
+ * Use mode='set' on registration and password changes to enforce the stronger policy,
+ * and mode='login' on sign-in so existing accounts with 6-character passwords keep working.
+ */
 export function validatePassword(
-  raw: unknown
+  raw: unknown,
+  mode: 'set' | 'login' = 'set'
 ): { ok: true; password: string } | { ok: false; error: string } {
   if (typeof raw !== 'string') {
     return { ok: false, error: 'Password is required.' };
   }
-  if (raw.length < 6 || raw.length > 72) {
-    return { ok: false, error: 'Password must be between 6 and 72 characters.' };
+  if (mode === 'login') {
+    if (raw.length === 0 || raw.length > 72) {
+      return { ok: false, error: 'Invalid username or password.' };
+    }
+    return { ok: true, password: raw };
+  }
+  if (raw.length < 10 || raw.length > 72) {
+    return { ok: false, error: 'Password must be between 10 and 72 characters.' };
+  }
+  if (COMMON_WEAK_PASSWORDS.has(raw.toLowerCase()) || /^(.)\1+$/.test(raw)) {
+    return { ok: false, error: 'Please choose a stronger, less predictable password.' };
   }
   return { ok: true, password: raw };
 }
@@ -216,9 +401,16 @@ export async function verifyPassword(password: string, storedHash: string): Prom
     const storedBuf = Buffer.from(hexKey, 'hex');
     if (derived.length !== storedBuf.length) return false;
     return crypto.timingSafeEqual(derived, storedBuf);
-  } catch {
+  } catch (err) {
+    if (err instanceof ScryptBusyError) {
+      throw err;
+    }
     return false;
   }
+}
+
+export async function verifyDummyPassword(password: string): Promise<void> {
+  await verifyPassword(password, getDummyPasswordHash());
 }
 
 export function generateSessionId(): string {
@@ -229,15 +421,33 @@ export function hashSessionId(rawId: string): string {
   return crypto.createHash('sha256').update(rawId).digest('hex');
 }
 
+function getCookieValues(cookieHeader: string | undefined, targetName: string): string[] {
+  const values: string[] = [];
+  if (!cookieHeader) return values;
+  for (const part of cookieHeader.split(';')) {
+    const eqIdx = part.indexOf('=');
+    if (eqIdx === -1) continue;
+    const key = part.slice(0, eqIdx).trim();
+    if (key !== targetName) continue;
+    const rawVal = part.slice(eqIdx + 1).trim();
+    try {
+      values.push(decodeURIComponent(rawVal));
+    } catch {
+      values.push(rawVal);
+    }
+  }
+  return values;
+}
+
 export function parseCookies(cookieHeader: string | undefined): Record<string, string> {
-  const out: Record<string, string> = {};
+  const out: Record<string, string> = Object.create(null);
   if (!cookieHeader) return out;
   for (const part of cookieHeader.split(';')) {
     const eqIdx = part.indexOf('=');
     if (eqIdx === -1) continue;
     const key = part.slice(0, eqIdx).trim();
+    if (!key || Object.prototype.hasOwnProperty.call(out, key)) continue; // first-cookie-wins
     const rawVal = part.slice(eqIdx + 1).trim();
-    if (!key) continue;
     try {
       out[key] = decodeURIComponent(rawVal);
     } catch {
@@ -253,31 +463,33 @@ export function extractSessionCookie(req: {
   const rawHeader = Array.isArray(req.headers.cookie)
     ? req.headers.cookie.join('; ')
     : req.headers.cookie;
-  const cookies = parseCookies(rawHeader);
-  const val = cookies[SESSION_COOKIE_NAME];
+  const matches = getCookieValues(rawHeader, SESSION_COOKIE_NAME);
+  // Reject duplicate session cookies to prevent cookie-shadowing attacks.
+  if (matches.length !== 1) return null;
+  const val = matches[0];
   return val && val.length >= 16 && val.length <= 256 ? val : null;
-}
-
-function getRequestProto(req: Request): string {
-  const forwarded = req.headers['x-forwarded-proto'];
-  if (typeof forwarded === 'string' && forwarded.trim().length > 0) {
-    return forwarded.split(',')[0].trim().toLowerCase();
-  }
-  return req.secure ? 'https' : 'http';
 }
 
 function shouldUseSecureCookie(req: Request): boolean {
   if (process.env.NODE_ENV === 'production') return true;
-  if (getRequestProto(req) === 'https') return true;
-  const origin = req.headers.origin;
-  if (typeof origin === 'string' && origin.startsWith('https://')) return true;
+  if (req.secure) return true;
   return false;
+}
+
+function resolveSameSiteMode(): 'lax' | 'none' {
+  const raw = process.env.COOKIE_SAMESITE?.trim().toLowerCase();
+  if (raw === 'none') return 'none';
+  return 'lax';
 }
 
 function buildCookieAttributes(req: Request, maxAgeSeconds: number): string {
   const secure = shouldUseSecureCookie(req);
-  if (secure) {
+  const sameSite = resolveSameSiteMode();
+  if (secure && sameSite === 'none') {
     return `Path=/; Max-Age=${maxAgeSeconds}; HttpOnly; Secure; SameSite=None; Partitioned`;
+  }
+  if (secure) {
+    return `Path=/; Max-Age=${maxAgeSeconds}; HttpOnly; Secure; SameSite=Lax`;
   }
   return `Path=/; Max-Age=${maxAgeSeconds}; HttpOnly; SameSite=Lax`;
 }
@@ -343,10 +555,9 @@ export async function revokeSessionId(rawId: string | null | undefined): Promise
 export function verifyCookieCsrf(req: Request, allowedOrigins: Set<string>): boolean {
   const originHeader = req.headers.origin;
   if (typeof originHeader === 'string' && originHeader.trim().length > 0) {
-    return isOriginAllowed(originHeader, req.headers.host, allowedOrigins);
+    return isOriginAllowed(originHeader, req.headers.host, allowedOrigins, req.secure);
   }
-
-  // When Origin is omitted on cookie-authenticated mutations, require a custom header.
+  // Require a custom header when Origin is omitted on cookie mutations.
   const xrw = req.headers['x-requested-with'];
   return typeof xrw === 'string' && xrw.trim().length > 0;
 }
@@ -370,7 +581,7 @@ function setCachedTokenVersion(userId: number, version: number): void {
   });
 }
 
-async function getCurrentTokenVersion(userId: number): Promise<number | null> {
+export async function getCurrentTokenVersion(userId: number): Promise<number | null> {
   const now = Date.now();
   const cached = tokenVersionCache.get(userId);
   if (cached && cached.expiresAt > now) {
@@ -416,7 +627,7 @@ export function signAuthToken(user: {
 
 export function verifyAuthToken(
   token: string | undefined | null
-): { id: number; username: string; tokenVersion: number } | null {
+): { id: number; username: string; tokenVersion: number; exp: number } | null {
   if (!token || typeof token !== 'string') return null;
   const parts = token.split('.');
   if (parts.length !== 2) return null;
@@ -456,6 +667,7 @@ export function verifyAuthToken(
       id: decoded.uid,
       username: decoded.usr,
       tokenVersion: decoded.tv,
+      exp: decoded.exp,
     };
   } catch {
     return null;
@@ -486,6 +698,7 @@ export function signRunToken(params: {
   gameMode: SoloGameMode;
   isMultiplayer?: boolean;
   roomCode?: string;
+  matchId?: string;
 }): { runToken: string; startedAt: number; nonce: string; expiresAt: number } {
   const startedAt = Date.now();
   const nonce = crypto.randomBytes(16).toString('base64url');
@@ -494,12 +707,18 @@ export function signRunToken(params: {
     isMp && typeof params.roomCode === 'string' && /^[A-Z0-9]{4,10}$/i.test(params.roomCode.trim())
       ? params.roomCode.trim().toUpperCase()
       : undefined;
+  const cleanMatchId =
+    isMp && typeof params.matchId === 'string' && /^[A-Za-z0-9_-]{8,64}$/.test(params.matchId.trim())
+      ? params.matchId.trim()
+      : undefined;
+
   const payload: RunTokenPayload = {
     uid: params.userId,
     car: params.carSpec,
     mode: params.gameMode,
     mp: isMp,
     ...(cleanRoom ? { room: cleanRoom } : {}),
+    ...(cleanMatchId ? { matchId: cleanMatchId } : {}),
     iat: startedAt,
     nonce,
   };
@@ -512,7 +731,7 @@ export function signRunToken(params: {
     runToken: `${payloadB64}.${sig}`,
     startedAt,
     nonce,
-    expiresAt: startedAt + MAX_RUN_DURATION_MS,
+    expiresAt: startedAt + getMaxRunDurationMs(params.gameMode),
   };
 }
 
@@ -520,7 +739,7 @@ export function verifyRunToken(
   rawToken: unknown,
   expectedUserId: number
 ): { ok: true; payload: RunTokenPayload; elapsedMs: number } | { ok: false; error: string } {
-  if (typeof rawToken !== 'string' || rawToken.length < 24 || rawToken.length > 512) {
+  if (typeof rawToken !== 'string' || rawToken.length < 24 || rawToken.length > 640) {
     return { ok: false, error: 'Missing or invalid run token. Start a new run to submit.' };
   }
   const parts = rawToken.split('.');
@@ -553,6 +772,7 @@ export function verifyRunToken(
       !Number.isInteger(decoded.uid) ||
       typeof decoded.car !== 'string' ||
       typeof decoded.mode !== 'string' ||
+      !VALID_GAME_MODES.has(decoded.mode as SoloGameMode) ||
       typeof decoded.mp !== 'boolean' ||
       typeof decoded.iat !== 'number' ||
       !Number.isFinite(decoded.iat) ||
@@ -571,8 +791,9 @@ export function verifyRunToken(
     if (elapsedMs < MIN_RUN_DURATION_MS) {
       return { ok: false, error: 'Run ended too quickly to record.' };
     }
-    if (elapsedMs > MAX_RUN_DURATION_MS) {
-      return { ok: false, error: 'Run token expired.' };
+    const maxDurationMs = getMaxRunDurationMs(decoded.mode as SoloGameMode);
+    if (elapsedMs > maxDurationMs) {
+      return { ok: false, error: 'Run token expired for this game mode.' };
     }
 
     return {
@@ -612,6 +833,50 @@ export function hashRunMetrics(input: {
   return crypto.createHash('sha256').update(canonical).digest('hex');
 }
 
+function computeRunPhysicsBounds(params: {
+  carSpec: string;
+  upgrades: CarUpgrades;
+  gameMode: SoloGameMode;
+  elapsedMs: number;
+  sector: number;
+}): {
+  elapsedSec: number;
+  modeScoreMult: number;
+  effectiveSector: number;
+  maxElapsedSector: number;
+  theoreticalPeak: number;
+  maxPlausiblePeakKmh: number;
+} {
+  const elapsedSec = Math.max(0.05, params.elapsedMs / 1000);
+  const upgraded = computeUpgradedSpec(getCarSpec(params.carSpec), params.upgrades);
+  const modeSpeedMult = params.gameMode === 'blitz' ? 1.15 : 1.0;
+  const modeScoreMult =
+    params.gameMode === 'blitz' ? 1.35 : params.gameMode === 'hardcore' ? 1.6 : 1.0;
+  const nitroMult = 1.28 * upgraded.nitroThrustBonus;
+
+  // Tightly bound reachable sector by real elapsed time and vehicle max nitro speed.
+  const baseNitroPeak = upgraded.maxSpeedKmh * modeSpeedMult * nitroMult;
+  const approxMaxDistanceKm =
+    (elapsedSec / 3600) * (baseNitroPeak + Math.min(200, elapsedSec * 1.5)) * ARCADE_DISTANCE_SCALE * 1.12;
+  const maxElapsedSector = Math.min(
+    1000,
+    Math.floor(approxMaxDistanceKm / SECTOR_LENGTH_KM) + 1
+  );
+  const effectiveSector = Math.min(Math.max(1, Math.floor(params.sector)), maxElapsedSector);
+  const sectorSpeedBonus = Math.max(0, Math.min(200, effectiveSector - 1)) * 10;
+  const theoreticalPeak = (upgraded.maxSpeedKmh * modeSpeedMult + sectorSpeedBonus) * nitroMult;
+  const maxPlausiblePeakKmh = Math.min(2000, Math.ceil(theoreticalPeak * 1.12 + 20));
+
+  return {
+    elapsedSec,
+    modeScoreMult,
+    effectiveSector,
+    maxElapsedSector,
+    theoreticalPeak,
+    maxPlausiblePeakKmh,
+  };
+}
+
 export function validateRunMetrics(input: {
   carSpec: string;
   upgrades: CarUpgrades;
@@ -626,60 +891,166 @@ export function validateRunMetrics(input: {
   takedowns: number;
   bossesDefeated: number;
 }): { ok: true } | { ok: false; error: string } {
-  const elapsedSec = Math.max(1.5, input.elapsedMs / 1000);
-  const upgraded = computeUpgradedSpec(getCarSpec(input.carSpec), input.upgrades);
-  const modeSpeedMult = input.gameMode === 'blitz' ? 1.15 : 1.0;
-  const modeScoreMult =
-    input.gameMode === 'blitz' ? 1.35 : input.gameMode === 'hardcore' ? 1.6 : 1.0;
-  const nitroMult = 1.28 * upgraded.nitroThrustBonus;
+  const {
+    elapsedSec,
+    modeScoreMult,
+    effectiveSector,
+    maxElapsedSector,
+    theoreticalPeak,
+    maxPlausiblePeakKmh,
+  } = computeRunPhysicsBounds({
+    carSpec: input.carSpec,
+    upgrades: input.upgrades,
+    gameMode: input.gameMode,
+    elapsedMs: input.elapsedMs,
+    sector: input.sector,
+  });
 
-  // Derive an upper bound for reachable sector from elapsed time without trusting submitted sector.
-  const baseNitroPeak = upgraded.maxSpeedKmh * modeSpeedMult * nitroMult;
-  const maxElapsedSector = Math.min(
-    1000,
-    Math.ceil(((elapsedSec / 3600) * (baseNitroPeak + 200) * ARCADE_DISTANCE_SCALE * 1.35) / SECTOR_LENGTH_KM) + 3
-  );
-  const effectiveSector = Math.min(input.sector, maxElapsedSector);
-  const sectorSpeedBonus = Math.max(0, Math.min(200, effectiveSector - 1)) * 10;
-  const theoreticalPeak = (upgraded.maxSpeedKmh * modeSpeedMult + sectorSpeedBonus) * nitroMult;
+  if (input.elapsedMs > getMaxRunDurationMs(input.gameMode)) {
+    return { ok: false, error: 'Submitted run duration exceeds mode limits.' };
+  }
 
-  const maxPlausiblePeakKmh = Math.min(2000, Math.ceil(theoreticalPeak * 1.18 + 30));
   if (input.peakSpeedKmh > maxPlausiblePeakKmh) {
     return { ok: false, error: 'Submitted peak speed exceeds vehicle limits.' };
   }
 
   const maxPlausibleDistanceKm =
-    (elapsedSec / 3600) * theoreticalPeak * ARCADE_DISTANCE_SCALE * 1.25 + 0.5;
+    (elapsedSec / 3600) * theoreticalPeak * ARCADE_DISTANCE_SCALE * 1.15 + 0.15;
   if (input.distanceKm > maxPlausibleDistanceKm) {
     return { ok: false, error: 'Submitted distance exceeds elapsed time limit.' };
   }
 
-  const maxPlausibleSector = Math.floor(input.distanceKm / SECTOR_LENGTH_KM) + 2;
-  if (input.sector > maxPlausibleSector) {
+  if (input.sector > maxElapsedSector + 1) {
+    return { ok: false, error: 'Submitted sector exceeds elapsed time limit.' };
+  }
+
+  const maxPlausibleSector = Math.floor(input.distanceKm / SECTOR_LENGTH_KM) + 1;
+  if (input.sector > maxPlausibleSector + 1) {
     return { ok: false, error: 'Submitted sector exceeds distance covered.' };
   }
 
-  // Bosses only spawn on even sectors in solo mode and never spawn in multiplayer.
+  // Bosses spawn on even solo sectors only (sector 2, 4, 6...).
   const maxBossesBySector = input.isMultiplayer ? 0 : Math.floor(effectiveSector / 2);
   if (input.bossesDefeated > maxBossesBySector) {
     return { ok: false, error: 'Submitted boss count exceeds reachable sectors.' };
   }
 
-  const maxNearMisses = Math.ceil(elapsedSec * 6 + 15);
-  const maxTakedowns = Math.ceil(elapsedSec * 1.5 + 8);
+  // Smoothly scale counters with real elapsed time (no large flat bonus at t=0).
+  const maxNearMisses = Math.ceil(elapsedSec * 4.5 + 2);
+  const maxTakedowns = Math.ceil(elapsedSec * 0.65 + 1);
   if (input.nearMisses > maxNearMisses || input.takedowns > maxTakedowns) {
     return { ok: false, error: 'Submitted run counters exceed elapsed time limits.' };
   }
 
-  const passiveCap = elapsedSec * theoreticalPeak * 0.14 * 10 * modeScoreMult;
-  const sectorBonusCap = ((input.sector * (input.sector + 1)) / 2) * 1000 * modeScoreMult;
+  // Use clamped effectiveSector instead of raw client sector to prevent quadratic inflation.
+  const passiveCap = elapsedSec * theoreticalPeak * 0.14 * 8.5 * modeScoreMult;
+  const sectorBonusCap = ((effectiveSector * (effectiveSector + 1)) / 2) * 1000 * modeScoreMult;
   const eventBonusCap =
-    (input.nearMisses * 2000 + input.takedowns * 4000 + input.bossesDefeated * 12000) *
+    (input.nearMisses * 1800 + input.takedowns * 4000 + input.bossesDefeated * 18400) *
     modeScoreMult;
-  const maxPlausibleScore = Math.ceil(passiveCap + sectorBonusCap + eventBonusCap + 20_000);
+  const maxPlausibleScore = Math.ceil(passiveCap + sectorBonusCap + eventBonusCap + 5_000);
 
   if (input.score > maxPlausibleScore) {
     return { ok: false, error: 'Submitted score exceeds realistic bounds for this run.' };
+  }
+
+  return { ok: true };
+}
+
+export function validateGhostReplayConsistency(input: {
+  ghostSamples: GhostSample[];
+  carSpec: string;
+  upgrades: CarUpgrades;
+  gameMode: SoloGameMode;
+  elapsedMs: number;
+  distanceKm: number;
+  sector: number;
+}): { ok: true } | { ok: false; error: string } {
+  const samples = input.ghostSamples;
+  if (!Array.isArray(samples) || samples.length === 0) {
+    return { ok: true };
+  }
+  if (samples.length > MAX_GHOST_SAMPLES) {
+    return { ok: false, error: 'Ghost replay exceeds maximum sample count.' };
+  }
+
+  const { maxPlausiblePeakKmh } = computeRunPhysicsBounds({
+    carSpec: input.carSpec,
+    upgrades: input.upgrades,
+    gameMode: input.gameMode,
+    elapsedMs: input.elapsedMs,
+    sector: input.sector,
+  });
+
+  const maxAllowedTimeSec = Math.max(0, input.elapsedMs / 1000) + GHOST_TIME_BUFFER_SEC;
+  const maxKmPerSec = (maxPlausiblePeakKmh * ARCADE_DISTANCE_SCALE) / 3600;
+  let prevT = -1;
+  let prevD = -1;
+  let anchorT = 0;
+  let anchorD = 0;
+
+  for (let i = 0; i < samples.length; i++) {
+    const sample = samples[i];
+    if (!sample || typeof sample !== 'object') {
+      return { ok: false, error: 'Malformed ghost replay sample.' };
+    }
+    const { t, d, x } = sample;
+    if (!Number.isFinite(t) || !Number.isFinite(d) || !Number.isFinite(x)) {
+      return { ok: false, error: 'Ghost replay contains non-finite telemetry.' };
+    }
+    if (t < 0 || t > maxAllowedTimeSec) {
+      return { ok: false, error: 'Ghost replay timestamp exceeds run duration.' };
+    }
+    if (d < 0) {
+      return { ok: false, error: 'Ghost replay distance cannot be negative.' };
+    }
+    if (x < -1.0 || x > 1.0) {
+      return { ok: false, error: 'Ghost replay lateral position is out of bounds.' };
+    }
+
+    if (i === 0) {
+      const initialAllowedKm = (t + 0.5) * maxKmPerSec + 0.1;
+      if (d > initialAllowedKm) {
+        return { ok: false, error: 'Ghost replay starts at an implausible distance.' };
+      }
+      anchorT = t;
+      anchorD = d;
+    } else {
+      if (t < prevT) {
+        return { ok: false, error: 'Ghost replay timestamps must be non-decreasing.' };
+      }
+      if (d < prevD) {
+        return { ok: false, error: 'Ghost replay distances must be non-decreasing.' };
+      }
+
+      // Enforce per-step kinematic bound regardless of how small deltaT is.
+      const deltaT = t - prevT;
+      const deltaD = d - prevD;
+      const maxStepKm = deltaT * maxKmPerSec + GHOST_STEP_ROUNDING_TOLERANCE_KM;
+      if (deltaD > maxStepKm) {
+        return { ok: false, error: 'Ghost replay segment speed exceeds vehicle limits.' };
+      }
+
+      // Also verify cumulative window velocity so repeated micro-steps cannot stack.
+      const windowT = t - anchorT;
+      if (windowT >= 0.25) {
+        const windowD = d - anchorD;
+        const impliedWindowKmh = (windowD * 3600) / (windowT * ARCADE_DISTANCE_SCALE);
+        if (impliedWindowKmh > maxPlausiblePeakKmh * 1.08 + 15) {
+          return { ok: false, error: 'Ghost replay sustained speed exceeds vehicle limits.' };
+        }
+        anchorT = t;
+        anchorD = d;
+      }
+    }
+
+    prevT = t;
+    prevD = d;
+  }
+
+  const lastSample = samples[samples.length - 1];
+  if (Math.abs(lastSample.d - input.distanceKm) > GHOST_FINAL_DISTANCE_TOLERANCE_KM) {
+    return { ok: false, error: 'Ghost replay distance does not match submitted run distance.' };
   }
 
   return { ok: true };
@@ -693,7 +1064,7 @@ export function extractBearerToken(req: Request): string | null {
 }
 
 async function resolveRequestAuth(req: AuthenticatedRequest): Promise<void> {
-  // If an explicit Authorization header is supplied, evaluate it strictly without silently falling back to a cookie.
+  // Explicit Authorization header takes precedence; do not fall back to cookies when present.
   const bearer = extractBearerToken(req);
   if (bearer) {
     const signedUser = await verifyAuthTokenWithRevocation(bearer);

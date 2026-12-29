@@ -1,6 +1,6 @@
 import React, { useRef, useState } from 'react';
 import { X, UserCheck, UserPlus, Eye, EyeOff, Upload, Trash2 } from 'lucide-react';
-import { API_URL, apiFetch } from '../api';
+import { API_URL, apiFetch, readJsonResponse } from '../api';
 import {
   AVATAR_PRESETS,
   processUploadedAvatar,
@@ -13,7 +13,22 @@ interface AuthModalProps {
   contextMessage?: string | null;
   guestGarage?: CloudGarageState;
   onClose: () => void;
-  onAuthenticated: (token: string, user: AuthUser, sessionId?: string) => void;
+  onAuthenticated: (token: string, user: AuthUser) => void;
+}
+
+function getPasswordStrength(pw: string): { label: string; score: number; color: string } {
+  if (!pw) return { label: '', score: 0, color: 'bg-white/10' };
+  let score = 0;
+  if (pw.length >= 10) score += 1;
+  if (pw.length >= 14) score += 1;
+  if (/[a-z]/.test(pw) && /[A-Z]/.test(pw)) score += 1;
+  if (/\d/.test(pw) || /[^a-zA-Z0-9]/.test(pw)) score += 1;
+  if (/^(.)\1+$/.test(pw)) score = 0;
+
+  if (score <= 1) return { label: 'Weak', score: 1, color: 'bg-[#ef4444]' };
+  if (score === 2) return { label: 'Fair', score: 2, color: 'bg-[#f59e0b]' };
+  if (score === 3) return { label: 'Good', score: 3, color: 'bg-[#38bdf8]' };
+  return { label: 'Strong', score: 4, color: 'bg-[#10b981]' };
 }
 
 export const AuthModal: React.FC<AuthModalProps> = ({
@@ -35,7 +50,8 @@ export const AuthModal: React.FC<AuthModalProps> = ({
   const [submitting, setSubmitting] = useState(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
-  const previewAvatarSrc = resolveAvatarSrc(selectedAvatar);
+  const previewAvatarSrc = resolveAvatarSrc(selectedAvatar, API_URL);
+  const strength = getPasswordStrength(password);
 
   const handleFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -59,12 +75,22 @@ export const AuthModal: React.FC<AuthModalProps> = ({
       setError('Username must be 3–20 letters, numbers, or underscores.');
       return;
     }
-    if (password.length < 6) {
-      setError('Password must be at least 6 characters.');
-      return;
-    }
-    if (mode === 'register' && password !== confirmPassword) {
-      setError('Passwords do not match.');
+
+    if (mode === 'register') {
+      if (password.length < 10 || password.length > 72) {
+        setError('Password must be 10–72 characters.');
+        return;
+      }
+      if (/^(.)\1+$/.test(password)) {
+        setError('Password cannot repeat a single character.');
+        return;
+      }
+      if (password !== confirmPassword) {
+        setError('Passwords do not match.');
+        return;
+      }
+    } else if (password.length < 1 || password.length > 72) {
+      setError('Enter your password.');
       return;
     }
 
@@ -81,20 +107,16 @@ export const AuthModal: React.FC<AuthModalProps> = ({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
       });
-      const rawText = await res.text();
-      let data: { token?: string; sessionId?: string; user?: AuthUser; error?: string } = {};
-      if (rawText) {
-        try {
-          data = JSON.parse(rawText) as typeof data;
-        } catch {
-          // Non-JSON error response (e.g. proxy 502 HTML)
-        }
-      }
+      const data = await readJsonResponse<{
+        token: string;
+        user: AuthUser;
+        error: string;
+      }>(res);
       if (!res.ok || !data.token || !data.user) {
         setError(data.error ?? `Could not sign in (HTTP ${res.status}). Please try again.`);
         return;
       }
-      onAuthenticated(data.token, data.user, data.sessionId);
+      onAuthenticated(data.token, data.user);
     } catch {
       setError('Network error while connecting to server.');
     } finally {
@@ -130,7 +152,6 @@ export const AuthModal: React.FC<AuthModalProps> = ({
           </p>
         )}
 
-        {/* Segmented Mode Tabs */}
         <div className="grid grid-cols-2 gap-1 p-1 bg-[#0c0e12] border border-white/10">
           <button
             type="button"
@@ -184,7 +205,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                 type={showPassword ? 'text' : 'password'}
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
-                placeholder="Minimum 6 characters"
+                placeholder={mode === 'register' ? 'Minimum 10 characters' : 'Enter your password'}
                 autoComplete={mode === 'register' ? 'new-password' : 'current-password'}
                 maxLength={72}
                 className="w-full h-11 pl-3.5 pr-11 bg-[#0c0e12] border border-white/15 text-[#f5f2eb] text-sm focus:outline-none focus:border-[#e63946]"
@@ -200,6 +221,24 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                 {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
               </button>
             </div>
+            {mode === 'register' && (
+              <div className="flex flex-col gap-1 pt-0.5">
+                <div className="flex gap-1" aria-hidden="true">
+                  {[1, 2, 3, 4].map((step) => (
+                    <span
+                      key={step}
+                      className={`h-1 flex-1 transition-colors ${
+                        step <= strength.score ? strength.color : 'bg-white/10'
+                      }`}
+                    />
+                  ))}
+                </div>
+                <div className="flex items-center justify-between text-[10px] text-[#94a3b8]">
+                  <span>10–72 characters. Mix letters and numbers for a stronger password.</span>
+                  {strength.label && <span className="font-semibold text-[#cbd5e1]">{strength.label}</span>}
+                </div>
+              </div>
+            )}
           </label>
 
           {mode === 'register' && (
@@ -229,7 +268,6 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                 </div>
               </label>
 
-              {/* Profile Picture Selector (Upload or Preset) */}
               <div className="flex flex-col gap-2.5 p-3.5 bg-[#0c0e12] border border-white/12">
                 <div className="flex items-center justify-between gap-3">
                   <span className="text-xs font-medium text-[#cbd5e1]">

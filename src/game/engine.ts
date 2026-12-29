@@ -1,4 +1,3 @@
-// src/game/engine.ts
 import { ArcadeAudio } from './audio';
 import {
   BiomeId,
@@ -33,6 +32,12 @@ import {
   sanitizeCustomization,
   sanitizeUpgrades,
 } from './types';
+import {
+  MAX_GHOST_SAMPLES,
+  finalizeGhostSamples,
+  getHardcoreAwareMaxArmor,
+  recordGhostSample,
+} from './progression';
 
 const HIGH_SCORE_KEY = 'redline_runner_highscore_v1';
 const SECTOR_LENGTH_KM = 1.15;
@@ -202,6 +207,7 @@ export class GameEngine {
   private ghostReplay: GhostReplay | null = null;
   private recordedGhostSamples: GhostSample[] = [];
   private ghostSampleTimer = 0;
+  private ghostSampleInterval = 0.25;
 
   // Player state
   private playerXOffset = 0.25;
@@ -621,6 +627,7 @@ export class GameEngine {
 
     this.recordedGhostSamples = [{ t: 0, d: 0, x: Number(startOffset.toFixed(3)) }];
     this.ghostSampleTimer = 0;
+    this.ghostSampleInterval = 0.25;
 
     this.sectorBanner = `SECTOR 1 · ${BIOMES.canyon.label.toUpperCase()}`;
     this.sectorBannerTimer = 2.4;
@@ -683,7 +690,7 @@ export class GameEngine {
     return this.status;
   }
 
-  // Responsive road & entity scaling so the highway fits cleanly on any mobile portrait/landscape screen
+  // Responsive road & entity scaling for mobile screens.
   private getRoadHalfWidth(): number {
     if (this.width < 640) {
       return Math.min(200, Math.max(114, this.width * 0.355));
@@ -698,7 +705,7 @@ export class GameEngine {
 
   private getWorldScrollFactor(): number {
     if (!this.mobileMode) return 3.85;
-    // Calibrate vertical pixel speed to screen height so traffic stays crisp and readable on mobile
+    // Scale vertical scroll speed to screen height on mobile.
     const heightRatio = Math.min(1.0, Math.max(0.76, this.height / 760));
     return 2.95 * heightRatio;
   }
@@ -814,7 +821,6 @@ export class GameEngine {
       return;
     }
 
-    // === PLAYING STATE ===
     this.raceElapsed += dt;
     if (this.invulnTimer > 0) this.invulnTimer = Math.max(0, this.invulnTimer - dt);
     if (this.playerHitFlash > 0) this.playerHitFlash = Math.max(0, this.playerHitFlash - dt);
@@ -923,17 +929,23 @@ export class GameEngine {
     this.worldDistancePx += worldSpeedPx * dt;
     this.distanceKm += (this.playerSpeedKmh / 3600) * dt * 2.1;
 
-    // Record Ghost sample every 0.25s in solo mode
-    if (!this.isMultiplayer && this.recordedGhostSamples.length < 720) {
+    // Record Ghost sample dynamically in solo mode so long/Endless runs stay <= 720 samples.
+    if (!this.isMultiplayer) {
       this.ghostSampleTimer += dt;
-      if (this.ghostSampleTimer >= 0.25) {
+      if (this.ghostSampleTimer >= this.ghostSampleInterval) {
         this.ghostSampleTimer = 0;
-        this.recordedGhostSamples.push({
-          t: Number(this.raceElapsed.toFixed(2)),
-          d: Number(this.distanceKm.toFixed(4)),
-          x: Number(this.playerXOffset.toFixed(3)),
-          n: this.isNitroActive ? true : undefined,
-        });
+        const result = recordGhostSample(
+          this.recordedGhostSamples,
+          {
+            t: this.raceElapsed,
+            d: this.distanceKm,
+            x: this.playerXOffset,
+            n: this.isNitroActive ? true : undefined,
+          },
+          this.ghostSampleInterval,
+          MAX_GHOST_SAMPLES
+        );
+        this.ghostSampleInterval = result.intervalSec;
       }
     }
 
@@ -989,7 +1001,7 @@ export class GameEngine {
       );
       this.audio.playCheckpoint();
 
-      // Automatically trigger Chief Interceptor Boss Pursuit every 2nd sector
+      // Spawn Chief Interceptor boss every 2nd sector.
       if (!this.isMultiplayer && this.sector % 2 === 0 && this.sector > this.lastBossSector) {
         this.lastBossSector = this.sector;
         if (!this.traffic.some((t) => t.kind === 'boss' && t.rivalState !== 'spun_out')) {
@@ -1261,7 +1273,7 @@ export class GameEngine {
   }
 
   private spawnTrafficCar(isRival: boolean, customY?: number, forcedXOffset?: number): boolean {
-    // Draw all RNG values upfront so early returns never desynchronize shared multiplayer seeds
+    // Draw RNG values upfront to keep multiplayer seeds in sync.
     const laneRoll = Math.floor(this.rng() * 4);
     const rivalDirRoll = isRival ? this.rng() : 0;
     const kindRoll = isRival ? 0 : this.rng();
@@ -1299,7 +1311,7 @@ export class GameEngine {
         bandCount += 1;
       }
     }
-    // Always preserve at least one open escape gap across the highway width
+    // Keep at least one lane open.
     if (!isRival && customY === undefined && bandCount >= 3) {
       return false;
     }
@@ -1455,8 +1467,9 @@ export class GameEngine {
     const lane = Math.floor(this.rng() * 4);
     const repairRoll = this.rng();
     const bobRoll = this.rng();
+    const maxArm = getHardcoreAwareMaxArmor(this.effectiveSpec.maxArmor, this.gameMode);
     const kind: PickupKind =
-      this.armor < this.effectiveSpec.maxArmor && repairRoll < 0.34 ? 'repair' : 'nitro';
+      this.armor < maxArm && repairRoll < 0.34 ? 'repair' : 'nitro';
     this.pickups.push({
       id: this.nextEntityId++,
       kind,
@@ -1555,7 +1568,7 @@ export class GameEngine {
               }
               this.triggerCallout('ROADBLOCK HIT! ARMOR -1', 'crimson');
             }
-            // Leave roadblock visible while passing through during invulnerability frames
+            // Keep roadblock visible during i-frames.
           } else {
             h.triggered = true;
             if (!this.isNitroActive) {
@@ -1935,6 +1948,16 @@ export class GameEngine {
       }
     } else {
       this.status = 'GAME_OVER';
+      finalizeGhostSamples(
+        this.recordedGhostSamples,
+        {
+          t: this.raceElapsed,
+          d: this.distanceKm,
+          x: this.playerXOffset,
+          n: this.isNitroActive ? true : undefined,
+        },
+        MAX_GHOST_SAMPLES
+      );
       if (finalScore >= this.highScore && finalScore > 0) {
         this.highScore = finalScore;
         this.isNewBest = true;
@@ -2150,9 +2173,6 @@ export class GameEngine {
     });
   }
 
-  // =========================================================================
-  // RENDERING PIPELINE
-  // =========================================================================
   private render(): void {
     const ctx = this.ctx;
     const biome = BIOMES[this.getCurrentBiome()];

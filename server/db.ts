@@ -42,7 +42,10 @@ const OPTIMISTIC_WRITE_MAX_RETRIES = 3;
 const SETTLE_WRITE_MAX_RETRIES = 5;
 const PRUNE_BATCH_LIMIT = 250;
 const RETENTION_MS = 90 * 24 * 60 * 60 * 1000;
-const FOUNDER_USERNAME_LOWER = 'usayd';
+const MAINTENANCE_INTERVAL_MS = 60 * 60 * 1000;
+
+const VALID_MISSION_IDS = new Set<string>(MISSION_CATALOG.map((m) => m.id));
+const VALID_PERIOD_KEY_RE = /^\d{4}-(?:\d{2}-\d{2}|W\d{2})$/;
 
 export const DEFAULT_USER_SETTINGS: UserSettings = {
   soloMode: 'classic',
@@ -132,14 +135,16 @@ interface CompactGhostPayload {
   s: CompactGhostSample[];
 }
 
-// In-memory caches to keep Turso reads and memory bounded
+// In-memory LRU caches to keep Turso reads and memory bounded
 const LEADERBOARD_CACHE_TTL_MS = 60_000;
 const GHOST_CACHE_TTL_MS = 120_000;
 const AVATAR_CACHE_TTL_MS = 5 * 60_000;
+const MISSING_AVATAR_CACHE_TTL_MS = 60_000;
 const LEADERBOARD_CACHE_DISPLAY_LIMIT = 50;
-const MAX_CACHE_ENTRIES = 80;
-const MAX_AVATAR_CACHE_ENTRIES = 120;
-const MAX_AVATAR_CACHE_BYTES = 12 * 1024 * 1024;
+const MAX_CACHE_ENTRIES = 200;
+const MAX_AVATAR_CACHE_ENTRIES = 240;
+const MAX_AVATAR_CACHE_BYTES = 16 * 1024 * 1024;
+const MAX_MISSING_AVATAR_CACHE_ENTRIES = 500;
 
 interface CachedLeaderboard {
   expiresAt: number;
@@ -164,7 +169,19 @@ interface CachedAvatar {
 const leaderboardCache = new Map<string, CachedLeaderboard>();
 const ghostCache = new Map<string, CachedGhost>();
 const avatarCache = new Map<number, CachedAvatar>();
+const missingAvatarCache = new Map<number, number>(); // userId -> expiresAt
 let avatarCacheBytes = 0;
+
+let maintenanceTimer: ReturnType<typeof setInterval> | null = null;
+let maintenanceRunning = false;
+
+function getBoundedCache<T>(map: Map<string, T>, key: string): T | undefined {
+  const value = map.get(key);
+  if (value === undefined) return undefined;
+  map.delete(key);
+  map.set(key, value);
+  return value;
+}
 
 function setBoundedCache<T>(map: Map<string, T>, key: string, value: T): void {
   if (map.size >= MAX_CACHE_ENTRIES && !map.has(key)) {
@@ -186,13 +203,39 @@ function makeAvatarEtag(avatar: string | null, updatedAt: number): string {
   return `"av-${hash}"`;
 }
 
+export function formatPublicAvatar(
+  userId: number,
+  avatar: string | null,
+  etag: string
+): string | null {
+  if (!avatar) return null;
+  if (avatar.startsWith('preset:')) return avatar;
+  const version = etag.replace(/[^a-zA-Z0-9_-]/g, '');
+  return `/api/avatars/${userId}?v=${version}`;
+}
+
+function setMissingAvatarCache(userId: number, now = Date.now()): void {
+  if (missingAvatarCache.size >= MAX_MISSING_AVATAR_CACHE_ENTRIES && !missingAvatarCache.has(userId)) {
+    const oldest = missingAvatarCache.keys().next().value;
+    if (oldest !== undefined) missingAvatarCache.delete(oldest);
+  }
+  missingAvatarCache.delete(userId);
+  missingAvatarCache.set(userId, now + MISSING_AVATAR_CACHE_TTL_MS);
+}
+
 function setAvatarCache(userId: number, record: UserAvatarRecord): void {
   const prev = avatarCache.get(userId);
   if (prev) {
     avatarCacheBytes -= prev.byteSize;
     avatarCache.delete(userId);
   }
-  const byteSize = record.avatar ? Buffer.byteLength(record.avatar, 'utf8') : 32;
+  if (!record.avatar) {
+    setMissingAvatarCache(userId);
+    return;
+  }
+  missingAvatarCache.delete(userId);
+
+  const byteSize = Buffer.byteLength(record.avatar, 'utf8');
   while (
     avatarCache.size > 0 &&
     (avatarCache.size >= MAX_AVATAR_CACHE_ENTRIES || avatarCacheBytes + byteSize > MAX_AVATAR_CACHE_BYTES)
@@ -214,9 +257,11 @@ function setAvatarCache(userId: number, record: UserAvatarRecord): void {
 export function invalidateAvatarCache(userId?: number): void {
   if (userId === undefined) {
     avatarCache.clear();
+    missingAvatarCache.clear();
     avatarCacheBytes = 0;
     return;
   }
+  missingAvatarCache.delete(userId);
   const prev = avatarCache.get(userId);
   if (prev) {
     avatarCacheBytes -= prev.byteSize;
@@ -359,24 +404,34 @@ async function tryDropColumn(
   }
 }
 
+function isAllowedMissionMapKey(key: string): boolean {
+  const sepIdx = key.indexOf(':');
+  if (sepIdx <= 0 || sepIdx === key.length - 1) return false;
+  const missionId = key.slice(0, sepIdx);
+  const periodKey = key.slice(sepIdx + 1);
+  return VALID_MISSION_IDS.has(missionId) && VALID_PERIOD_KEY_RE.test(periodKey);
+}
+
 function parseMissionsJson(raw: string | null | undefined): StoredMissionsMap {
-  if (!raw) return {};
+  const out = Object.create(null) as StoredMissionsMap;
+  if (!raw) return out;
   try {
     const parsed = JSON.parse(raw);
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
-    const out: StoredMissionsMap = {};
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return out;
     for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
-      if (!v || typeof v !== 'object') continue;
+      if (!isAllowedMissionMapKey(k)) continue;
+      if (!v || typeof v !== 'object' || Array.isArray(v)) continue;
       const entry = v as { p?: unknown; c?: unknown; r?: unknown };
+      const progress = Number(entry.p);
       out[k] = {
-        p: Math.max(0, Number(entry.p) || 0),
+        p: Number.isFinite(progress) && progress > 0 ? progress : 0,
         c: entry.c ? 1 : 0,
         r: entry.r ? 1 : 0,
       };
     }
     return out;
   } catch {
-    return {};
+    return out;
   }
 }
 
@@ -407,7 +462,7 @@ function parseStoredGarage(raw: string | null | undefined): CloudGarageState {
   }
 }
 
-// Strict ownership check: only starter cars and explicitly purchased unlockedCars in garage_json.
+// Only starter cars and purchased unlockedCars in garage_json.
 function mergeUnlockedCars(garage: CloudGarageState): string[] {
   const set = new Set<string>(STARTER_CAR_IDS);
   for (const id of garage.unlockedCars) {
@@ -422,7 +477,12 @@ function mergeUpgradeMaps(
   base: Record<string, ReturnType<typeof sanitizeUpgrades>>,
   extra: Record<string, ReturnType<typeof sanitizeUpgrades>>
 ): Record<string, ReturnType<typeof sanitizeUpgrades>> {
-  const out: Record<string, ReturnType<typeof sanitizeUpgrades>> = { ...base };
+  const out: Record<string, ReturnType<typeof sanitizeUpgrades>> = Object.create(null);
+  for (const [carId, up] of Object.entries(base)) {
+    if (VALID_CAR_IDS.has(carId)) {
+      out[carId] = sanitizeUpgrades(up);
+    }
+  }
   for (const [carId, up] of Object.entries(extra)) {
     if (!VALID_CAR_IDS.has(carId)) continue;
     const prev = sanitizeUpgrades(out[carId]);
@@ -503,8 +563,20 @@ async function addColumnIfMissing(cols: Set<string>, col: string, sql: string): 
   }
 }
 
+async function applyConfiguredFounderId(): Promise<void> {
+  const raw = process.env.FOUNDER_USER_ID?.trim();
+  if (!raw || !/^\d+$/.test(raw)) return;
+  const founderUserId = Number(raw);
+  if (!Number.isSafeInteger(founderUserId) || founderUserId <= 0) return;
+
+  await client.execute({
+    sql: 'UPDATE users SET is_founder = 1 WHERE id = ? AND is_founder = 0',
+    args: [founderUserId],
+  });
+}
+
 async function runSchemaInit(): Promise<void> {
-  // Store schema version in a normal table because Turso disallows write PRAGMAs like PRAGMA user_version = N.
+  // Turso disallows write PRAGMAs (e.g. user_version), so track schema version here.
   await client.execute(`
     CREATE TABLE IF NOT EXISTS schema_meta (
       key TEXT PRIMARY KEY,
@@ -790,7 +862,8 @@ async function runSchemaInit(): Promise<void> {
         for (const r of mRes.rows) {
           const uid = Number(r.user_id);
           const key = `${String(r.mission_id)}:${String(r.period_key)}`;
-          const map = grouped.get(uid) ?? {};
+          if (!isAllowedMissionMapKey(key)) continue;
+          const map = grouped.get(uid) ?? (Object.create(null) as StoredMissionsMap);
           map[key] = {
             p: Math.max(0, Number(r.progress ?? 0)),
             c: Number(r.completed ?? 0) === 1 ? 1 : 0,
@@ -871,7 +944,7 @@ async function runSchemaInit(): Promise<void> {
           const carId = String(r.car_spec ?? '');
           if (!VALID_CAR_IDS.has(carId)) continue;
           touchedUsers.add(uid);
-          const map = legacyUpgradesByUser.get(uid) ?? {};
+          const map = legacyUpgradesByUser.get(uid) ?? Object.create(null);
           map[carId] = sanitizeUpgrades({
             engine: Number(r.engine ?? 0),
             nitro: Number(r.nitro ?? 0),
@@ -920,7 +993,7 @@ async function runSchemaInit(): Promise<void> {
       if (hasUpgradesTable) await client.execute('DROP TABLE IF EXISTS car_upgrades');
     }
 
-    // One-time backfill of mode_bests_json & is_grandmaster from existing solo scores
+    // Backfill mode_bests_json and is_grandmaster from solo scores.
     const [allUsersRes, bestsRes] = await client.batch(
       [
         'SELECT id, garage_json FROM users',
@@ -964,14 +1037,8 @@ async function runSchemaInit(): Promise<void> {
     }
   }
 
-  if (currentVersion < 3) {
-    // One-time backfill for DB-backed founder flag
-    await client.execute({
-      sql: 'UPDATE users SET is_founder = 1 WHERE username_lower = ?',
-      args: [FOUNDER_USERNAME_LOWER],
-    });
-  }
-
+  // Existing DB-backed is_founder flags (e.g. legacy Founder row) are preserved untouched.
+  // No username-based backfill is performed.
   await client.execute({
     sql: `INSERT INTO schema_meta (key, value) VALUES ('schema_version', ?)
           ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
@@ -1002,6 +1069,7 @@ export function getDbMode(): 'turso' | 'local' {
 export async function initDb(): Promise<void> {
   if (!isRemoteDb) {
     await runSchemaInit();
+    await applyConfiguredFounderId();
     console.log('Database initialized (local SQLite).');
     return;
   }
@@ -1009,7 +1077,14 @@ export async function initDb(): Promise<void> {
   let lastErr: unknown;
   for (let attempt = 1; attempt <= 2; attempt++) {
     try {
-      await withTimeout(runSchemaInit(), REMOTE_INIT_TIMEOUT_MS, 'Remote Turso init');
+      await withTimeout(
+        (async () => {
+          await runSchemaInit();
+          await applyConfiguredFounderId();
+        })(),
+        REMOTE_INIT_TIMEOUT_MS,
+        'Remote Turso init'
+      );
       console.log('Database initialized (remote Turso).');
       return;
     } catch (err) {
@@ -1033,7 +1108,32 @@ export async function initDb(): Promise<void> {
   client = createLocalDbClient();
   isRemoteDb = false;
   await runSchemaInit();
+  await applyConfiguredFounderId();
   console.log('Database initialized (local SQLite fallback).');
+}
+
+export function startMaintenancePruning(): void {
+  if (maintenanceTimer) return;
+  maintenanceTimer = setInterval(() => {
+    if (maintenanceRunning) return;
+    maintenanceRunning = true;
+    const now = Date.now();
+    void Promise.all([pruneExpiredSessions(now), pruneOldRecords(now)])
+      .catch((err) => {
+        console.error('Scheduled DB maintenance pruning failed:', err);
+      })
+      .finally(() => {
+        maintenanceRunning = false;
+      });
+  }, MAINTENANCE_INTERVAL_MS);
+  maintenanceTimer.unref?.();
+}
+
+export function stopMaintenancePruning(): void {
+  if (maintenanceTimer) {
+    clearInterval(maintenanceTimer);
+    maintenanceTimer = null;
+  }
 }
 
 function mapUserRow(row: Row): DbUser {
@@ -1080,6 +1180,20 @@ export async function getUserAvatarRecord(userId: number): Promise<UserAvatarRec
     avatarCache.delete(userId);
   }
 
+  const missingUntil = missingAvatarCache.get(userId);
+  if (missingUntil && missingUntil > now) {
+    missingAvatarCache.delete(userId);
+    missingAvatarCache.set(userId, missingUntil);
+    return {
+      avatar: null,
+      updatedAt: 0,
+      etag: makeAvatarEtag(null, 0),
+    };
+  }
+  if (missingUntil) {
+    missingAvatarCache.delete(userId);
+  }
+
   const res = await client.execute({
     sql: 'SELECT avatar, updated_at FROM user_avatars WHERE user_id = ? LIMIT 1',
     args: [userId],
@@ -1102,18 +1216,31 @@ export async function getUserAvatar(userId: number): Promise<string | null> {
   return record.avatar;
 }
 
-async function batchGetAvatars(userIds: number[]): Promise<Map<number, string | null>> {
+export async function getUserPublicAvatar(userId: number): Promise<string | null> {
+  const record = await getUserAvatarRecord(userId);
+  return formatPublicAvatar(userId, record.avatar, record.etag);
+}
+
+async function batchGetPublicAvatars(userIds: number[]): Promise<Map<number, string | null>> {
+  const uniqueIds = Array.from(new Set(userIds));
   const now = Date.now();
   const out = new Map<number, string | null>();
   const missing: number[] = [];
 
-  for (const uid of userIds) {
+  for (const uid of uniqueIds) {
     const cached = avatarCache.get(uid);
     if (cached && cached.expiresAt > now) {
-      out.set(uid, cached.record.avatar);
-    } else {
-      missing.push(uid);
+      avatarCache.delete(uid);
+      avatarCache.set(uid, cached);
+      out.set(uid, formatPublicAvatar(uid, cached.record.avatar, cached.record.etag));
+      continue;
     }
+    const missingUntil = missingAvatarCache.get(uid);
+    if (missingUntil && missingUntil > now) {
+      out.set(uid, null);
+      continue;
+    }
+    missing.push(uid);
   }
 
   if (missing.length > 0) {
@@ -1127,22 +1254,15 @@ async function batchGetAvatars(userIds: number[]): Promise<Map<number, string | 
       const uid = Number(r.user_id);
       const avatar = r.avatar !== null && r.avatar !== undefined ? String(r.avatar) : null;
       const updatedAt = Number(r.updated_at ?? 0);
+      const etag = makeAvatarEtag(avatar, updatedAt);
       foundSet.add(uid);
-      out.set(uid, avatar);
-      setAvatarCache(uid, {
-        avatar,
-        updatedAt,
-        etag: makeAvatarEtag(avatar, updatedAt),
-      });
+      out.set(uid, formatPublicAvatar(uid, avatar, etag));
+      setAvatarCache(uid, { avatar, updatedAt, etag });
     }
     for (const uid of missing) {
       if (!foundSet.has(uid)) {
         out.set(uid, null);
-        setAvatarCache(uid, {
-          avatar: null,
-          updatedAt: 0,
-          etag: makeAvatarEtag(null, 0),
-        });
+        setMissingAvatarCache(uid, now);
       }
     }
   }
@@ -1273,7 +1393,7 @@ export async function consumeRunNonce(
     return { ok: false, reason: 'duplicate' };
   }
 
-  // Cross-scope verification closes concurrent settle vs. leaderboard payload mismatches
+  // Verify payload hash matches across settle and leaderboard scopes.
   if (cleanHash) {
     const otherScope = scope === 'settle' ? 'leaderboard' : 'settle';
     const checkRes = await client.execute({
@@ -1319,6 +1439,15 @@ export async function createSessionRecord(params: {
           VALUES (?, ?, ?, ?, ?)`,
     args: [params.idHash, params.userId, now, now, params.expiresAt],
   });
+}
+
+export async function isSessionHashValid(idHash: string, now = Date.now()): Promise<boolean> {
+  if (!idHash) return false;
+  const res = await client.execute({
+    sql: 'SELECT 1 FROM sessions WHERE id_hash = ? AND expires_at > ? LIMIT 1',
+    args: [idHash, now],
+  });
+  return res.rows.length > 0;
 }
 
 export async function findValidSessionWithUser(
@@ -1452,8 +1581,8 @@ export async function createUser(
   });
   const garageJson = JSON.stringify(cleanGarage);
   const modeBestsJson = JSON.stringify(EMPTY_MODE_BEST_SCORES);
-  // Persist the owner founder badge even on fresh databases; later renames preserve this flag.
-  const isFounder = usernameLower === FOUNDER_USERNAME_LOWER ? 1 : 0;
+  // Founder privileges are never granted automatically on public signup.
+  const isFounder = 0;
 
   const insertRes = await client.execute({
     sql: `INSERT INTO users (
@@ -1481,11 +1610,7 @@ export async function createUser(
       etag: makeAvatarEtag(avatar, now),
     });
   } else {
-    setAvatarCache(userId, {
-      avatar: null,
-      updatedAt: 0,
-      etag: makeAvatarEtag(null, 0),
-    });
+    setMissingAvatarCache(userId, now);
   }
 
   return {
@@ -1671,6 +1796,9 @@ export async function recordMultiplayerMatch(params: {
   isPublic: boolean;
   standings: unknown[];
 }): Promise<void> {
+  if (!Array.isArray(params.standings) || params.standings.length < 2) {
+    return;
+  }
   const now = Date.now();
   await client.execute({
     sql: `INSERT INTO multiplayer_matches (
@@ -1685,13 +1813,10 @@ export async function recordMultiplayerMatch(params: {
       now,
     ],
   });
-  if (Math.random() < 0.01) {
-    void pruneOldRecords(now).catch(() => {});
-  }
 }
 
 export async function getUserGrandmasterSummary(user: DbUser) {
-  // Perform a fresh single-row PK read so post-PB responses always reflect committed mode_bests_json.
+  // Re-read row so post-PB responses see committed mode_bests_json.
   const res = await client.execute({
     sql: 'SELECT garage_json, mode_bests_json, is_grandmaster FROM users WHERE id = ? LIMIT 1',
     args: [user.id],
@@ -1785,7 +1910,7 @@ export async function saveUserGarageCosmetics(
     const effectiveUnlocked = mergeUnlockedCars(existing);
     const unlockedSet = new Set(effectiveUnlocked);
 
-    // Never allow client sync to overwrite upgrades or unlock locked cars
+    // Keep server-owned upgrades and unlocks intact.
     const nextSelectedCar = unlockedSet.has(selectedCar) ? selectedCar : existing.selectedCar;
     const filteredCustomizations: Record<string, CarCustomization> = {
       ...existing.customizations,
@@ -1849,14 +1974,14 @@ export async function unlockUserCar(
     const currentCredits = Math.max(0, Math.floor(Number(row.credits ?? 0)));
     const rawGarageJson =
       row.garage_json !== null && row.garage_json !== undefined ? String(row.garage_json) : null;
+    const rawModeBestsJson =
+      row.mode_bests_json !== null && row.mode_bests_json !== undefined
+        ? String(row.mode_bests_json)
+        : null;
     const garage = parseStoredGarage(rawGarageJson);
     const effectiveUnlocked = mergeUnlockedCars(garage);
     const unlockedSet = new Set(effectiveUnlocked);
-    const modeBestScores = extractModeBestScores(
-      row.mode_bests_json !== null && row.mode_bests_json !== undefined
-        ? String(row.mode_bests_json)
-        : null
-    );
+    const modeBestScores = extractModeBestScores(rawModeBestsJson);
 
     if (unlockedSet.has(carSpec)) {
       const syncedGarage: CloudGarageState = { ...garage, unlockedCars: effectiveUnlocked };
@@ -1897,7 +2022,7 @@ export async function unlockUserCar(
     const updateRes = await client.execute({
       sql: `UPDATE users
             SET credits = ?, garage_json = ?, is_grandmaster = ?
-            WHERE id = ? AND credits = ? AND garage_json IS ?`,
+            WHERE id = ? AND credits = ? AND garage_json IS ? AND mode_bests_json IS ?`,
       args: [
         nextCredits,
         JSON.stringify(nextGarage),
@@ -1905,6 +2030,7 @@ export async function unlockUserCar(
         userId,
         currentCredits,
         rawGarageJson,
+        rawModeBestsJson,
       ],
     });
     if (Number(updateRes.rowsAffected ?? 0) > 0) {
@@ -2085,7 +2211,7 @@ export async function settleUserRun(params: {
     }
 
     const prevMissionsMap = parseMissionsJson(rawMissionsJson);
-    const nextMissionsMap: StoredMissionsMap = {};
+    const nextMissionsMap = Object.create(null) as StoredMissionsMap;
     let missionCredits = 0;
     const completedMissions: string[] = [];
     const missionsView: MissionProgressView[] = [];
@@ -2133,7 +2259,7 @@ export async function settleUserRun(params: {
     const totalCreditsEarned = Math.max(0, raceCredits + missionCredits);
     const nextMissionsJson = JSON.stringify(nextMissionsMap);
 
-    // Atomic increments prevent overwriting concurrent car/upgrade purchases or parallel settlements.
+    // Atomic increments avoid clobbering concurrent purchases or settlements.
     const updateSql = cleanKey
       ? `UPDATE users
          SET credits = credits + ?,
@@ -2216,9 +2342,6 @@ export async function settleUserRun(params: {
       const batchRes = await client.batch(writeStmts, 'write');
       const updatedCount = Number(batchRes[0]?.rowsAffected ?? 0);
       if (updatedCount > 0) {
-        if (Math.random() < 0.01) {
-          void pruneOldRecords(nowMs).catch(() => {});
-        }
         const freshRow = batchRes[batchRes.length - 1]?.rows[0];
         return {
           raceCredits,
@@ -2230,7 +2353,7 @@ export async function settleUserRun(params: {
           missions: missionsView,
         };
       }
-      // Either missions_json changed concurrently or run_key was just settled; retry to inspect.
+      // Concurrent missions_json change or duplicate run_key; retry.
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       if (cleanKey && /UNIQUE constraint failed|PRIMARY KEY/i.test(msg)) {
@@ -2469,7 +2592,7 @@ async function fetchUserLeaderboardEntry(
   if (!row) return null;
   const uid = Number(row.user_id);
   const gm = String(row.game_mode ?? 'classic');
-  const avatar = await getUserAvatar(uid);
+  const avatar = await getUserPublicAvatar(uid);
 
   return {
     rank: Number(row.rank),
@@ -2507,10 +2630,10 @@ export async function getLeaderboardData(
   const now = Date.now();
   const { whereClause, args } = buildLeaderboardFilter(carFilter, modeFilter);
 
-  const cached = leaderboardCache.get(cacheKey);
+  const cached = getBoundedCache(leaderboardCache, cacheKey);
   if (cached && cached.expiresAt > now) {
     const sliced = cached.entries.slice(0, safeLimit);
-    const avatarMap = await batchGetAvatars(sliced.map((e) => e.userId));
+    const avatarMap = await batchGetPublicAvatars(sliced.map((e) => e.userId));
     const entries: LeaderboardEntry[] = sliced.map((e) => ({
       ...e,
       avatar: avatarMap.get(e.userId) ?? null,
@@ -2522,7 +2645,7 @@ export async function getLeaderboardData(
       if (cachedMe) {
         const myAvatar = avatarMap.has(currentUserId)
           ? avatarMap.get(currentUserId) ?? null
-          : await getUserAvatar(currentUserId);
+          : await getUserPublicAvatar(currentUserId);
         myEntry = { ...cachedMe, avatar: myAvatar };
       } else {
         myEntry = await fetchUserLeaderboardEntry(currentUserId, whereClause, args);
@@ -2602,7 +2725,7 @@ export async function getLeaderboardData(
   });
 
   const sliced = bareEntries.slice(0, safeLimit);
-  const avatarMap = await batchGetAvatars(sliced.map((e) => e.userId));
+  const avatarMap = await batchGetPublicAvatars(sliced.map((e) => e.userId));
   const entries: LeaderboardEntry[] = sliced.map((e) => ({
     ...e,
     avatar: avatarMap.get(e.userId) ?? null,
@@ -2614,7 +2737,7 @@ export async function getLeaderboardData(
     if (foundMe) {
       const myAvatar = avatarMap.has(currentUserId)
         ? avatarMap.get(currentUserId) ?? null
-        : await getUserAvatar(currentUserId);
+        : await getUserPublicAvatar(currentUserId);
       myEntry = { ...foundMe, avatar: myAvatar };
     } else {
       myEntry = await fetchUserLeaderboardEntry(currentUserId, whereClause, args);
@@ -2635,7 +2758,7 @@ export async function getTopGhostReplay(
   const validCar = carSpec && VALID_CAR_IDS.has(carSpec) ? carSpec : undefined;
   const cacheKey = `${gameMode}:${validCar ?? '__any__'}`;
   const now = Date.now();
-  const cached = ghostCache.get(cacheKey);
+  const cached = getBoundedCache(ghostCache, cacheKey);
   if (cached && cached.expiresAt > now) {
     return cached.ghost;
   }

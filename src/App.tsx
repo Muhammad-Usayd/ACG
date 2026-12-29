@@ -14,7 +14,7 @@ import {
   Coins,
   Ghost,
 } from 'lucide-react';
-import { API_URL, WS_URL, apiFetch } from './api';
+import { API_URL, WS_URL, apiFetch, readJsonResponse } from './api';
 import { ArcadeAudio } from './game/audio';
 import { GameEngine, RunSummary } from './game/engine';
 import {
@@ -73,24 +73,11 @@ import { MissionsCareerModal } from './components/MissionsCareerModal';
 
 const GARAGE_STORAGE_KEY = 'redline_runner_garage_v1';
 const GUEST_CAREER_KEY = 'redline_runner_guest_career_v1';
-const SESSION_STORAGE_KEY = 'redline_session_id_v1';
+const LEGACY_SESSION_STORAGE_KEY = 'redline_session_id_v1';
 
-function readStoredSessionId(): string | null {
+function clearLegacyStoredSessionId(): void {
   try {
-    const val = localStorage.getItem(SESSION_STORAGE_KEY);
-    return val && val.length >= 16 && val.length <= 256 ? val : null;
-  } catch {
-    return null;
-  }
-}
-
-function writeStoredSessionId(sessionId: string | null | undefined): void {
-  try {
-    if (sessionId && sessionId.length >= 16 && sessionId.length <= 256) {
-      localStorage.setItem(SESSION_STORAGE_KEY, sessionId);
-    } else if (sessionId === null) {
-      localStorage.removeItem(SESSION_STORAGE_KEY);
-    }
+    localStorage.removeItem(LEGACY_SESSION_STORAGE_KEY);
   } catch {
     // ignore storage errors
   }
@@ -408,7 +395,7 @@ export default function App() {
   const [tiltEnabled, setTiltEnabled] = useState<boolean>(false);
   const [hapticsEnabled, setHapticsEnabled] = useState<boolean>(true);
 
-  // Auth state (HttpOnly session cookie + stored sessionId persist across reloads; short-lived token kept in memory for split-origin WS)
+  // Auth state (in-memory bearer token + HttpOnly cookie; no session ID stored in localStorage).
   const [authToken, setAuthToken] = useState<string | null>(null);
   const [authUser, setAuthUser] = useState<AuthUser | null>(null);
   const [authChecked, setAuthChecked] = useState(false);
@@ -419,7 +406,7 @@ export default function App() {
   authUserRef.current = authUser;
   const authUserId = authUser?.id ?? null;
 
-  // Derived Career & Garage State (Cloud if signed in, Guest localStorage otherwise)
+  // Derived career and garage state (cloud when signed in, localStorage for guests).
   const activeUnlockedCars = Array.from(
     new Set<string>([
       ...STARTER_CAR_IDS,
@@ -476,6 +463,7 @@ export default function App() {
   const [lastSettlement, setLastSettlement] = useState<RunSettlementResult | null>(null);
   const [scoreSaved, setScoreSaved] = useState(false);
   const [scoreError, setScoreError] = useState<string | null>(null);
+  const [runTokenWarning, setRunTokenWarning] = useState<string | null>(null);
   const [scoreSaveVersion, setScoreSaveVersion] = useState(0);
 
   // Multiplayer WebSocket state
@@ -492,6 +480,35 @@ export default function App() {
   });
   const pendingInviteCodeRef = useRef<string | null>(pendingInviteCode);
   pendingInviteCodeRef.current = pendingInviteCode;
+
+  // Prevent search crawlers from indexing invite query URLs (?room=...)
+  useEffect(() => {
+    if (!pendingInviteCode || typeof document === 'undefined') return;
+    const existing = document.querySelector<HTMLMetaElement>('meta[name="robots"]');
+    const previousContent = existing?.getAttribute('content') ?? null;
+    let injected: HTMLMetaElement | null = null;
+
+    if (existing) {
+      existing.setAttribute('content', 'noindex, follow');
+    } else {
+      injected = document.createElement('meta');
+      injected.setAttribute('name', 'robots');
+      injected.setAttribute('content', 'noindex, follow');
+      document.head.appendChild(injected);
+    }
+
+    return () => {
+      if (injected && injected.parentNode) {
+        injected.parentNode.removeChild(injected);
+      } else if (existing) {
+        if (previousContent !== null) {
+          existing.setAttribute('content', previousContent);
+        } else {
+          existing.removeAttribute('content');
+        }
+      }
+    };
+  }, [pendingInviteCode]);
 
   const selectedCarRef = useRef<CarSpecId>(selectedCar);
   selectedCarRef.current = selectedCar;
@@ -537,7 +554,7 @@ export default function App() {
     }
   }, []);
 
-  // Persist local guest garage & career ONLY when playing as a guest (never overwrite guest storage with signed-in account data)
+  // Persist guest garage and career only while signed out.
   useEffect(() => {
     if (!authChecked || authUserId) return;
     try {
@@ -593,7 +610,7 @@ export default function App() {
     return () => window.clearTimeout(timer);
   }, [authToken, authUserId, selectedCar, customizations]);
 
-  // Debounced cloud user settings sync when authenticated (skips no-op writes)
+  // Debounced cloud settings sync when authenticated.
   useEffect(() => {
     if (!authToken || !authUserId) return;
     const settingsPayload: UserSettings = {
@@ -630,7 +647,7 @@ export default function App() {
     return () => window.clearTimeout(timer);
   }, [authToken, authUserId, soloMode, isMuted, autoAccelerate, tiltEnabled, hapticsEnabled, ghostEnabled]);
 
-  // Keep engine high score synced with DB when signed in and protect guest localStorage high score
+  // Keep engine high score synced with DB when signed in.
   const authBestScore = authUser?.stats?.bestScore;
   useEffect(() => {
     engineRef.current?.setPersistLocalHighScore(!authUserId);
@@ -639,35 +656,18 @@ export default function App() {
     }
   }, [authUserId, authBestScore]);
 
-  // Silently restore active session from HttpOnly cookie OR stored persistent session ID on page reload
+  // Restore session from HttpOnly cookie; clear any legacy localStorage session key.
   useEffect(() => {
     let cancelled = false;
     const restoreSession = async () => {
       try {
-        const storedSessionId = readStoredSessionId();
-        const headers: Record<string, string> = {};
-        if (storedSessionId) {
-          headers.Authorization = `Bearer ${storedSessionId}`;
-        }
-        const res = await apiFetch(`${API_URL}/api/auth/me`, { headers });
+        clearLegacyStoredSessionId();
+        const res = await apiFetch(`${API_URL}/api/auth/me`);
         if (!res.ok) {
-          if (res.status === 401 && storedSessionId) {
-            writeStoredSessionId(null);
-          }
           return;
         }
-        const rawText = await res.text();
-        if (!rawText) return;
-        let data: { token?: string; sessionId?: string; user?: AuthUser } = {};
-        try {
-          data = JSON.parse(rawText) as typeof data;
-        } catch {
-          return;
-        }
+        const data = await readJsonResponse<{ token?: string; user?: AuthUser }>(res);
         if (cancelled || didManualAuthRef.current || !data.token || !data.user) return;
-        if (data.sessionId) {
-          writeStoredSessionId(data.sessionId);
-        }
         setAuthToken(data.token);
         setAuthUser(data.user);
         applyAccountGarageAndSettings(data.user);
@@ -722,8 +722,9 @@ export default function App() {
       const seq = runTokenSeqRef.current + 1;
       runTokenSeqRef.current = seq;
       lastRunTokenRef.current = null;
+      setRunTokenWarning(null);
 
-      const promise = (async (): Promise<string | null> => {
+      const attempt = async (): Promise<{ token: string | null; retryable: boolean }> => {
         try {
           const res = await apiFetch(`${API_URL}/api/runs/start`, {
             method: 'POST',
@@ -735,21 +736,35 @@ export default function App() {
           });
           if (!res.ok) {
             console.warn('Run start token request failed with status', res.status);
-            return null;
+            return { token: null, retryable: res.status >= 500 || res.status === 429 };
           }
-          const rawText = await res.text();
-          if (!rawText) return null;
-          const data = JSON.parse(rawText) as { runToken?: string };
+          const data = await readJsonResponse<{ runToken?: string }>(res);
           const issued =
             typeof data.runToken === 'string' && data.runToken.length > 0 ? data.runToken : null;
-          if (issued && runTokenSeqRef.current === seq) {
-            lastRunTokenRef.current = issued;
-          }
-          return issued;
+          return { token: issued, retryable: false };
         } catch (err) {
           console.warn('Run start token error:', err);
-          return null;
+          return { token: null, retryable: true };
         }
+      };
+
+      const promise = (async (): Promise<string | null> => {
+        let result = await attempt();
+        if (!result.token && result.retryable && runTokenSeqRef.current === seq) {
+          await new Promise((resolve) => window.setTimeout(resolve, 400));
+          if (runTokenSeqRef.current === seq) {
+            result = await attempt();
+          }
+        }
+        if (runTokenSeqRef.current === seq) {
+          if (result.token) {
+            lastRunTokenRef.current = result.token;
+            setRunTokenWarning(null);
+          } else {
+            setRunTokenWarning('Could not connect to record this run — playing unranked.');
+          }
+        }
+        return result.token;
       })();
 
       activeRunTokenPromiseRef.current = promise;
@@ -791,9 +806,9 @@ export default function App() {
           console.warn('Run settlement failed with status', res.status);
           return;
         }
-        const rawText = await res.text();
-        if (!rawText) return;
-        const settled = JSON.parse(rawText) as RunSettlementResult;
+        const data = await readJsonResponse<RunSettlementResult>(res);
+        if (!data.stats || !data.missions) return;
+        const settled = data as RunSettlementResult;
         if (requestUserId !== null && authUserRef.current?.id !== requestUserId) return;
         setLastSettlement(settled);
         setAuthUser((prev) =>
@@ -915,8 +930,7 @@ export default function App() {
     };
   }, []);
 
-  // Sync mobile mode, auto-accelerate, and haptics to engine
-  // (Keep the player's manual Auto-Gas toggle intact across window resizes/rotations.)
+  // Sync mobile settings to engine without overriding manual Auto-Gas toggle.
   useEffect(() => {
     engineRef.current?.setMobileMode(isMobileMode);
   }, [isMobileMode]);
@@ -966,7 +980,7 @@ export default function App() {
     engineRef.current?.setCarSpec(selectedCar, activeCustom, activeUpgrades);
   }, [selectedCar, activeCustom, activeUpgrades]);
 
-  // Prompt sign-in if arriving via invite link (wait until session restore check completes)
+  // Prompt sign-in for invite links after session check.
   useEffect(() => {
     if (authChecked && pendingInviteCode && !authUser) {
       setAuthContextMsg(`Sign in or create an account to join Room ${pendingInviteCode}.`);
@@ -1026,7 +1040,11 @@ export default function App() {
         onTelemetry: (telemetry) => {
           const ws = wsRef.current;
           if (ws && ws.readyState === WebSocket.OPEN) {
-            ws.send(JSON.stringify({ type: 'race:telemetry', ...telemetry }));
+            try {
+              ws.send(JSON.stringify({ type: 'race:telemetry', ...telemetry }));
+            } catch {
+              // ignore transient socket errors during disconnect
+            }
           }
         },
       }
@@ -1064,7 +1082,7 @@ export default function App() {
       const code = e.code;
       const status = engine.getStatus();
 
-      // Only intercept arrow/Space scrolling during active gameplay or pause so buttons remain keyboard-accessible.
+      // Only block arrow/Space scrolling during active play or pause.
       if (
         (status === 'PLAYING' || status === 'PAUSED') &&
         ['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Space'].includes(code)
@@ -1148,6 +1166,12 @@ export default function App() {
     const connect = () => {
       if (closedByEffect) return;
 
+      if (!WS_URL) {
+        setWsConnected(false);
+        setWsError('Multiplayer requires a secure (HTTPS/WSS) connection.');
+        return;
+      }
+
       let ws: WebSocket;
       try {
         ws = new WebSocket(WS_URL);
@@ -1215,6 +1239,16 @@ export default function App() {
               engineRef.current.returnToTitle();
             }
             setShowMultiplayer(true);
+          } else if (nextRoom.status === 'RACING') {
+            const currentStatus = engineRef.current?.getStatus();
+            if (currentStatus === 'PLAYING' || currentStatus === 'MP_WAITING') {
+              setShowMultiplayer(false);
+            } else {
+              setWsError(
+                'Reconnected to an active race — live standings update until the finish.'
+              );
+              setShowMultiplayer(true);
+            }
           }
         } else if (type === 'room:countdown') {
           setRoom(msg.room as RoomSnapshot);
@@ -1232,7 +1266,7 @@ export default function App() {
           const customToUse = me?.customization ?? activeCustomRef.current;
           const upgradesToUse = me?.upgrades ?? activeUpgradesRef.current;
           const startOffset = me?.xOffset ?? 0;
-          // Use the server-issued multiplayer runToken sent exclusively to this racer's socket.
+          // Use server-issued multiplayer runToken for this socket.
           const serverRunToken =
             typeof msg.runToken === 'string' && msg.runToken.length > 0 ? msg.runToken : null;
           runTokenSeqRef.current += 1;
@@ -1309,7 +1343,11 @@ export default function App() {
   const sendWs = useCallback((payload: unknown) => {
     const ws = wsRef.current;
     if (ws && ws.readyState === WebSocket.OPEN) {
-      ws.send(JSON.stringify(payload));
+      try {
+        ws.send(JSON.stringify(payload));
+      } catch {
+        // ignore transient socket errors during disconnect
+      }
     }
   }, []);
 
@@ -1351,21 +1389,13 @@ export default function App() {
             },
             body: JSON.stringify({ carSpec: carId }),
           });
-          const rawText = await res.text();
-          let data: {
+          const data = await readJsonResponse<{
             credits?: number;
             garage?: CloudGarageState;
             modeBestScores?: ModeBestScores;
             isGrandmaster?: boolean;
             error?: string;
-          } = {};
-          if (rawText) {
-            try {
-              data = JSON.parse(rawText) as typeof data;
-            } catch {
-              // Non-JSON response
-            }
-          }
+          }>(res);
           if (!res.ok || !data.garage) {
             if (requestUserId === null || authUserRef.current?.id === requestUserId) {
               setUnlockError(data.error ?? `Could not unlock vehicle (HTTP ${res.status}).`);
@@ -1463,19 +1493,11 @@ export default function App() {
             },
             body: JSON.stringify({ carSpec: carId, upgradeKey: key }),
           });
-          const rawText = await res.text();
-          let data: {
+          const data = await readJsonResponse<{
             credits?: number;
             garage?: CloudGarageState;
             error?: string;
-          } = {};
-          if (rawText) {
-            try {
-              data = JSON.parse(rawText) as typeof data;
-            } catch {
-              // Non-JSON error response
-            }
-          }
+          }>(res);
           if (!res.ok || !data.garage) {
             if (requestUserId === null || authUserRef.current?.id === requestUserId) {
               setUpgradeError(data.error ?? `Could not purchase upgrade (HTTP ${res.status}).`);
@@ -1562,6 +1584,7 @@ export default function App() {
     setLastSettlement(null);
     setScoreSaved(false);
     setScoreError(null);
+    setRunTokenWarning(null);
     const currentToken = authTokenRef.current;
     if (currentToken) {
       void requestRunToken(currentToken, selectedCar, soloMode);
@@ -1592,12 +1615,13 @@ export default function App() {
   }, [authUser]);
 
   const handleAuthenticated = useCallback(
-    (token: string, user: AuthUser, sessionId?: string) => {
+    (token: string, user: AuthUser) => {
       didManualAuthRef.current = true;
       setAuthChecked(true);
-      if (sessionId) {
-        writeStoredSessionId(sessionId);
-      }
+      clearLegacyStoredSessionId();
+      runTokenSeqRef.current += 1;
+      activeRunTokenPromiseRef.current = null;
+      lastRunTokenRef.current = null;
       setAuthToken(token);
       setAuthUser(user);
       setShowAuthModal(false);
@@ -1628,12 +1652,10 @@ export default function App() {
   const handleSignOut = useCallback(() => {
     didManualAuthRef.current = true;
     const currentToken = authTokenRef.current;
-    const storedSessionId = readStoredSessionId();
-    const logoutBearer = storedSessionId || currentToken;
-    writeStoredSessionId(null);
+    clearLegacyStoredSessionId();
     void apiFetch(`${API_URL}/api/auth/logout`, {
       method: 'POST',
-      headers: logoutBearer ? { Authorization: `Bearer ${logoutBearer}` } : undefined,
+      headers: currentToken ? { Authorization: `Bearer ${currentToken}` } : undefined,
     }).catch(() => {
       // Ignore network errors while clearing local session state
     });
@@ -1658,7 +1680,7 @@ export default function App() {
     lastSyncedSettingsJsonRef.current = '';
     setShowMultiplayer(false);
 
-    // Reset settings & restore isolated guest garage/high score so previous user's data never leaks.
+    // Reset settings and restore guest garage/high score.
     const defaults = getDefaultSettings(detectMobileHardware());
     setSoloMode(defaults.soloMode);
     setIsMuted(defaults.isMuted);
@@ -1772,7 +1794,7 @@ export default function App() {
         <canvas ref={canvasRef} className="block w-full h-full" />
       </div>
 
-      {/* TITLE SCREEN: GARAGE SHOWCASE OVER LIVE HIGHWAY */}
+      {/* Title screen */}
       {hud.status === 'TITLE' && (
         <div className="fixed inset-0 z-10 flex flex-col justify-between p-4 sm:p-8 lg:p-12 pt-safe pb-safe bg-gradient-to-r from-[#090b10]/94 via-[#090b10]/74 to-[#090b10]/25 overflow-y-auto">
           {/* Top Utility Bar */}
@@ -2037,6 +2059,16 @@ export default function App() {
         </div>
       )}
 
+      {runTokenWarning && !hud.isMultiplayer && (hud.status === 'PLAYING' || hud.status === 'PAUSED') && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="fixed bottom-4 left-1/2 -translate-x-1/2 z-30 max-w-md px-3.5 py-2 bg-[#12151d]/95 border border-[#f59e0b]/50 text-[#fde68a] text-xs font-medium text-center pointer-events-none"
+        >
+          {runTokenWarning}
+        </div>
+      )}
+
       {/* Active HUD & Solo Modals */}
       <GameHUD
         hud={hud}
@@ -2142,10 +2174,8 @@ export default function App() {
           authToken={authToken}
           authUser={authUser}
           onClose={() => setShowProfileModal(false)}
-          onUpdated={(nextToken, nextUser, nextSessionId) => {
-            if (nextSessionId) {
-              writeStoredSessionId(nextSessionId);
-            }
+          onUpdated={(nextToken, nextUser) => {
+            clearLegacyStoredSessionId();
             setAuthToken(nextToken);
             setAuthUser((prev) => (prev && prev.id === nextUser.id ? nextUser : prev));
             setShowProfileModal(false);
@@ -2158,7 +2188,6 @@ export default function App() {
         <LeaderboardModal
           authToken={authToken}
           authUser={authUser}
-          selectedCar={selectedCar}
           initialModeFilter={hud.status === 'GAME_OVER' ? soloMode : 'all'}
           refreshKey={scoreSaveVersion}
           onClose={() => setShowLeaderboard(false)}

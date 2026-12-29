@@ -8,27 +8,32 @@ import path from 'path';
 import zlib from 'node:zlib';
 import {
   AuthenticatedRequest,
-  MAX_RUN_DURATION_MS,
+  ScryptBusyError,
   buildAllowedOrigins,
   clearSessionCookie,
   createPersistentSession,
   extractBearerToken,
   extractSessionCookie,
+  getMaxRunDurationMs,
   hashPassword,
   hashRunMetrics,
   hashSessionId,
   invalidateTokenVersionCache,
   isOriginAllowed,
+  normalizeOrigin,
   optionalAuth,
   requireAuth,
+  resolveTrustProxySetting,
   revokeSessionId,
   setSessionCookie,
   signAuthToken,
   signRunToken,
+  validateGhostReplayConsistency,
   validatePassword,
   validateRunMetrics,
   validateUsername,
   verifyCookieCsrf,
+  verifyDummyPassword,
   verifyPassword,
   verifyRunToken,
 } from './server/auth.ts';
@@ -39,19 +44,21 @@ import {
   extractCloudGarage,
   findUserById,
   findUserByUsernameLower,
-  getDbMode,
+  formatPublicAvatar,
   getFullUserPayload,
   getLeaderboardData,
   getTopGhostReplay,
   getUserAvatarRecord,
   getUserGrandmasterSummary,
+  incrementTokenVersion,
   initDb,
   insertScore,
   purchaseUserUpgrade,
-  releaseRunNonce,
   saveUserGarageCosmetics,
   saveUserSettings,
   settleUserRun,
+  startMaintenancePruning,
+  stopMaintenancePruning,
   unlockUserCar,
   updateUserProfile,
 } from './server/db.ts';
@@ -61,6 +68,7 @@ import {
   disconnectSessionSockets,
   disconnectUserSockets,
   roomExists,
+  updateConnectedUserProfile,
   verifyMultiplayerRun,
 } from './server/rooms.ts';
 import { AVATAR_PRESETS, isValidAvatarValue } from './src/game/avatars.ts';
@@ -84,37 +92,264 @@ const VALID_CLASS_FILTERS = new Set(CAR_CLASSES.map((c) => `class:${c.id}`));
 const VALID_MODE_FILTERS = new Set(['all', 'classic', 'blitz', 'endless', 'hardcore', 'multiplayer']);
 const AVATAR_PRESET_MAP = new Map(AVATAR_PRESETS.map((p) => [p.id, p.dataUrl]));
 const JSON_COMPRESS_MIN_BYTES = 1024;
+const JSON_COMPRESS_MAX_BYTES = 512 * 1024;
+const MAX_AVATAR_DIMENSION_PX = 512;
 const DB_RETRY_BASE_MS = 5_000;
 const DB_RETRY_MAX_MS = 30_000;
 
-function hasValidImageMagicBytes(mime: string, buf: Buffer): boolean {
-  if (mime === 'png') {
-    return (
-      buf.length >= 8 &&
-      buf[0] === 0x89 &&
-      buf[1] === 0x50 &&
-      buf[2] === 0x4e &&
-      buf[3] === 0x47 &&
-      buf[4] === 0x0d &&
-      buf[5] === 0x0a &&
-      buf[6] === 0x1a &&
-      buf[7] === 0x0a
-    );
+// Enforce 1 active solo run token per user (in-memory for single-instance deployment).
+const MAX_ACTIVE_SOLO_RUNS = 10_000;
+const activeSoloRuns = new Map<number, { nonce: string; expiresAt: number }>();
+
+function trackActiveSoloRun(userId: number, nonce: string, expiresAt: number): void {
+  const now = Date.now();
+  if (activeSoloRuns.size >= MAX_ACTIVE_SOLO_RUNS && !activeSoloRuns.has(userId)) {
+    for (const [uid, entry] of activeSoloRuns.entries()) {
+      if (entry.expiresAt <= now) activeSoloRuns.delete(uid);
+    }
+    if (activeSoloRuns.size >= MAX_ACTIVE_SOLO_RUNS) {
+      const oldest = activeSoloRuns.keys().next().value;
+      if (oldest !== undefined) activeSoloRuns.delete(oldest);
+    }
   }
-  if (mime === 'jpeg') {
-    return buf.length >= 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff;
+  activeSoloRuns.delete(userId);
+  activeSoloRuns.set(userId, { nonce, expiresAt });
+}
+
+function isActiveSoloRunNonce(userId: number, nonce: string): boolean {
+  const entry = activeSoloRuns.get(userId);
+  if (!entry) return false;
+  if (entry.expiresAt <= Date.now()) {
+    activeSoloRuns.delete(userId);
+    return false;
   }
-  if (mime === 'webp') {
-    return (
-      buf.length >= 12 &&
-      buf.subarray(0, 4).toString('ascii') === 'RIFF' &&
-      buf.subarray(8, 12).toString('ascii') === 'WEBP'
-    );
+  return entry.nonce === nonce;
+}
+
+// Per-account progressive cooldown for password checks (login & profile password change).
+const ACCOUNT_BACKOFF_WINDOW_MS = 15 * 60_000;
+const ACCOUNT_BACKOFF_FREE_ATTEMPTS = 5;
+const ACCOUNT_BACKOFF_MAX_MS = 5 * 60_000;
+const MAX_ACCOUNT_BACKOFF_ENTRIES = 10_000;
+
+interface AccountFailureState {
+  count: number;
+  lastFailedAt: number;
+  blockedUntil: number;
+}
+const accountFailureMap = new Map<string, AccountFailureState>();
+
+function getAccountLockRemainingMs(key: string, now = Date.now()): number {
+  const entry = accountFailureMap.get(key);
+  if (!entry) return 0;
+  if (now - entry.lastFailedAt >= ACCOUNT_BACKOFF_WINDOW_MS && now >= entry.blockedUntil) {
+    accountFailureMap.delete(key);
+    return 0;
   }
+  return entry.blockedUntil > now ? entry.blockedUntil - now : 0;
+}
+
+function recordAccountFailure(key: string, now = Date.now()): void {
+  if (accountFailureMap.size >= MAX_ACCOUNT_BACKOFF_ENTRIES && !accountFailureMap.has(key)) {
+    for (const [k, v] of accountFailureMap.entries()) {
+      if (now - v.lastFailedAt >= ACCOUNT_BACKOFF_WINDOW_MS && now >= v.blockedUntil) {
+        accountFailureMap.delete(k);
+      }
+    }
+    if (accountFailureMap.size >= MAX_ACCOUNT_BACKOFF_ENTRIES) {
+      const oldest = accountFailureMap.keys().next().value;
+      if (oldest !== undefined) accountFailureMap.delete(oldest);
+    }
+  }
+  const prev = accountFailureMap.get(key);
+  const count =
+    prev && now - prev.lastFailedAt < ACCOUNT_BACKOFF_WINDOW_MS ? prev.count + 1 : 1;
+  let blockedUntil = 0;
+  if (count >= ACCOUNT_BACKOFF_FREE_ATTEMPTS) {
+    const exponent = count - ACCOUNT_BACKOFF_FREE_ATTEMPTS;
+    const delayMs = Math.min(ACCOUNT_BACKOFF_MAX_MS, 2_000 * Math.pow(2, exponent));
+    blockedUntil = now + delayMs;
+  }
+  accountFailureMap.delete(key);
+  accountFailureMap.set(key, { count, lastFailedAt: now, blockedUntil });
+}
+
+function clearAccountFailures(key: string): void {
+  accountFailureMap.delete(key);
+}
+
+// Precomputed CRC32 table for PNG chunk integrity checks.
+const CRC32_TABLE = (() => {
+  const table = new Uint32Array(256);
+  for (let i = 0; i < 256; i++) {
+    let c = i;
+    for (let j = 0; j < 8; j++) {
+      c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    }
+    table[i] = c >>> 0;
+  }
+  return table;
+})();
+
+function crc32(buf: Buffer): number {
+  let c = 0xffffffff;
+  for (let i = 0; i < buf.length; i++) {
+    c = CRC32_TABLE[(c ^ buf[i]) & 0xff] ^ (c >>> 8);
+  }
+  return (c ^ 0xffffffff) >>> 0;
+}
+
+function isValidPngBuffer(buf: Buffer): boolean {
+  if (buf.length < 33) return false;
+  if (
+    buf[0] !== 0x89 ||
+    buf[1] !== 0x50 ||
+    buf[2] !== 0x4e ||
+    buf[3] !== 0x47 ||
+    buf[4] !== 0x0d ||
+    buf[5] !== 0x0a ||
+    buf[6] !== 0x1a ||
+    buf[7] !== 0x0a
+  ) {
+    return false;
+  }
+
+  let offset = 8;
+  let chunkIndex = 0;
+  let hasIdat = false;
+  let hasIend = false;
+
+  while (offset + 12 <= buf.length) {
+    const length = buf.readUInt32BE(offset);
+    if (length > buf.length - offset - 12) return false;
+    const type = buf.subarray(offset + 4, offset + 8).toString('ascii');
+    if (!/^[A-Za-z]{4}$/.test(type)) return false;
+
+    const dataStart = offset + 8;
+    const dataEnd = dataStart + length;
+    const expectedCrc = buf.readUInt32BE(dataEnd);
+    const actualCrc = crc32(buf.subarray(offset + 4, dataEnd));
+    if (actualCrc !== expectedCrc) return false;
+
+    if (chunkIndex === 0) {
+      if (type !== 'IHDR' || length !== 13) return false;
+      const width = buf.readUInt32BE(dataStart);
+      const height = buf.readUInt32BE(dataStart + 4);
+      const bitDepth = buf[dataStart + 8];
+      const colorType = buf[dataStart + 9];
+      if (width < 1 || width > MAX_AVATAR_DIMENSION_PX) return false;
+      if (height < 1 || height > MAX_AVATAR_DIMENSION_PX) return false;
+      if (![1, 2, 4, 8, 16].includes(bitDepth)) return false;
+      if (![0, 2, 3, 4, 6].includes(colorType)) return false;
+    } else if (type === 'IHDR') {
+      return false;
+    }
+
+    if (type === 'IDAT') hasIdat = true;
+    offset = dataEnd + 4;
+    chunkIndex += 1;
+
+    if (type === 'IEND') {
+      if (length !== 0) return false;
+      hasIend = true;
+      break;
+    }
+  }
+
+  return hasIdat && hasIend && offset === buf.length;
+}
+
+function isValidJpegBuffer(buf: Buffer): boolean {
+  if (buf.length < 4 || buf[0] !== 0xff || buf[1] !== 0xd8) return false;
+  let offset = 2;
+  let foundDimensions = false;
+
+  while (offset + 1 < buf.length) {
+    if (buf[offset] !== 0xff) return false;
+    while (offset < buf.length && buf[offset] === 0xff) offset += 1;
+    if (offset >= buf.length) return false;
+
+    const marker = buf[offset];
+    offset += 1;
+
+    if (marker === 0xd9) break; // EOI
+    if (marker === 0xda) break; // SOS (entropy-coded image data follows)
+    if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) continue;
+
+    if (offset + 2 > buf.length) return false;
+    const segLen = buf.readUInt16BE(offset);
+    if (segLen < 2 || offset + segLen > buf.length) return false;
+
+    if (marker === 0xc0 || marker === 0xc1 || marker === 0xc2) {
+      if (segLen < 7) return false;
+      const height = buf.readUInt16BE(offset + 3);
+      const width = buf.readUInt16BE(offset + 5);
+      if (width < 1 || width > MAX_AVATAR_DIMENSION_PX) return false;
+      if (height < 1 || height > MAX_AVATAR_DIMENSION_PX) return false;
+      foundDimensions = true;
+    }
+
+    offset += segLen;
+  }
+
+  return foundDimensions;
+}
+
+function isValidWebpBuffer(buf: Buffer): boolean {
+  if (buf.length < 20) return false;
+  if (buf.subarray(0, 4).toString('ascii') !== 'RIFF') return false;
+  if (buf.subarray(8, 12).toString('ascii') !== 'WEBP') return false;
+
+  const riffSize = buf.readUInt32LE(4);
+  if (riffSize + 8 > buf.length || riffSize + 8 < 20) return false;
+
+  const chunkType = buf.subarray(12, 16).toString('ascii');
+  const chunkSize = buf.readUInt32LE(16);
+  const dataOffset = 20;
+  if (chunkSize > buf.length - dataOffset) return false;
+
+  let width = 0;
+  let height = 0;
+
+  if (chunkType === 'VP8X') {
+    if (chunkSize < 10) return false;
+    width = 1 + (buf[dataOffset + 4] | (buf[dataOffset + 5] << 8) | (buf[dataOffset + 6] << 16));
+    height = 1 + (buf[dataOffset + 7] | (buf[dataOffset + 8] << 8) | (buf[dataOffset + 9] << 16));
+  } else if (chunkType === 'VP8L') {
+    if (chunkSize < 5 || buf[dataOffset] !== 0x2f) return false;
+    const b1 = buf[dataOffset + 1];
+    const b2 = buf[dataOffset + 2];
+    const b3 = buf[dataOffset + 3];
+    const b4 = buf[dataOffset + 4];
+    width = 1 + (((b2 & 0x3f) << 8) | b1);
+    height = 1 + (((b4 & 0x0f) << 10) | (b3 << 2) | ((b2 & 0xc0) >> 6));
+  } else if (chunkType === 'VP8 ') {
+    if (chunkSize < 10) return false;
+    if (buf[dataOffset + 3] !== 0x9d || buf[dataOffset + 4] !== 0x01 || buf[dataOffset + 5] !== 0x2a) {
+      return false;
+    }
+    width = buf.readUInt16LE(dataOffset + 6) & 0x3fff;
+    height = buf.readUInt16LE(dataOffset + 8) & 0x3fff;
+  } else {
+    return false;
+  }
+
+  return (
+    width >= 1 &&
+    width <= MAX_AVATAR_DIMENSION_PX &&
+    height >= 1 &&
+    height <= MAX_AVATAR_DIMENSION_PX
+  );
+}
+
+function hasValidImageStructure(mime: string, buf: Buffer): boolean {
+  if (mime === 'png') return isValidPngBuffer(buf);
+  if (mime === 'jpeg') return isValidJpegBuffer(buf);
+  if (mime === 'webp') return isValidWebpBuffer(buf);
   return false;
 }
 
-function isValidAvatarWithMagicBytes(raw: unknown): boolean {
+function isValidAvatarWithStructure(raw: unknown): boolean {
   if (!isValidAvatarValue(raw)) return false;
   if (raw === null || raw === undefined || raw === '') return true;
   if (typeof raw !== 'string') return false;
@@ -124,7 +359,7 @@ function isValidAvatarWithMagicBytes(raw: unknown): boolean {
   if (!match) return false;
   try {
     const decoded = Buffer.from(match[2], 'base64');
-    return decoded.length > 0 && hasValidImageMagicBytes(match[1], decoded);
+    return decoded.length > 0 && hasValidImageStructure(match[1], decoded);
   } catch {
     return false;
   }
@@ -145,7 +380,7 @@ function decodeAvatarToBytes(avatar: string): { contentType: string; body: Buffe
   if (!match) return null;
   try {
     const body = Buffer.from(match[2], 'base64');
-    if (!hasValidImageMagicBytes(match[1], body)) return null;
+    if (!hasValidImageStructure(match[1], body)) return null;
     return {
       contentType: `image/${match[1]}`,
       body,
@@ -155,7 +390,25 @@ function decodeAvatarToBytes(avatar: string): { contentType: string; body: Buffe
   }
 }
 
+function buildFrameAncestorsDirective(): string[] {
+  const raw = process.env.ALLOWED_FRAME_ANCESTORS?.trim();
+  if (!raw) return ["'none'"];
+  const valid: string[] = [];
+  for (const part of raw.split(',')) {
+    const normalized = normalizeOrigin(part);
+    if (!normalized) continue;
+    if (isProduction && !normalized.startsWith('https://')) continue;
+    valid.push(normalized);
+  }
+  return valid.length > 0 ? Array.from(new Set(valid)) : ["'none'"];
+}
+
 function compressJsonMiddleware(req: Request, res: Response, next: NextFunction): void {
+  // Never compress authentication responses (BREACH mitigation).
+  if (req.path.startsWith('/auth/')) {
+    next();
+    return;
+  }
   const originalJson = res.json.bind(res);
   res.json = ((body: unknown) => {
     if (res.headersSent || req.method === 'HEAD') {
@@ -171,7 +424,7 @@ function compressJsonMiddleware(req: Request, res: Response, next: NextFunction)
     } catch {
       return originalJson(body);
     }
-    if (payload.length < JSON_COMPRESS_MIN_BYTES) {
+    if (payload.length < JSON_COMPRESS_MIN_BYTES || payload.length > JSON_COMPRESS_MAX_BYTES) {
       return originalJson(body);
     }
 
@@ -181,7 +434,7 @@ function compressJsonMiddleware(req: Request, res: Response, next: NextFunction)
     if (/\bbr\b/i.test(acceptEncoding)) {
       zlib.brotliCompress(
         payload,
-        { params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 4 } },
+        { params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 2 } },
         (err, compressed) => {
           if (err || res.headersSent) {
             if (!res.headersSent) {
@@ -199,7 +452,7 @@ function compressJsonMiddleware(req: Request, res: Response, next: NextFunction)
     }
 
     if (/\bgzip\b/i.test(acceptEncoding)) {
-      zlib.gzip(payload, { level: 6 }, (err, compressed) => {
+      zlib.gzip(payload, { level: 3 }, (err, compressed) => {
         if (err || res.headersSent) {
           if (!res.headersSent) {
             res.setHeader('Content-Length', String(payload.length));
@@ -221,32 +474,64 @@ function compressJsonMiddleware(req: Request, res: Response, next: NextFunction)
   next();
 }
 
+function handleScryptBusy(err: unknown, res: Response): boolean {
+  if (err instanceof ScryptBusyError || (err as { status?: number })?.status === 503) {
+    res.status(503).json({ error: 'Authentication service is busy. Please try again shortly.' });
+    return true;
+  }
+  return false;
+}
+
 async function startServer(): Promise<void> {
   const app = express();
-  app.set('trust proxy', 1);
+  app.set('trust proxy', resolveTrustProxySetting());
+
+  const allowedOrigins = buildAllowedOrigins();
+  const wsAllowedOrigins = Array.from(allowedOrigins)
+    .map((origin) => {
+      if (origin.startsWith('https://')) return `wss://${origin.slice('https://'.length)}`;
+      if (origin.startsWith('http://')) return `ws://${origin.slice('http://'.length)}`;
+      return '';
+    })
+    .filter(Boolean);
+  const frameAncestors = buildFrameAncestorsDirective();
+  const denyFraming = frameAncestors.length === 1 && frameAncestors[0] === "'none'";
 
   app.use(
     helmet({
-      contentSecurityPolicy: false,
+      contentSecurityPolicy: {
+        directives: {
+          defaultSrc: ["'self'"],
+          scriptSrc: isProduction
+            ? ["'self'"]
+            : ["'self'", "'unsafe-inline'", "'unsafe-eval'"],
+          styleSrc: ["'self'", "'unsafe-inline'", 'https://fonts.googleapis.com'],
+          fontSrc: ["'self'", 'https://fonts.gstatic.com'],
+          imgSrc: ["'self'", 'data:', 'blob:'],
+          connectSrc: ["'self'", ...allowedOrigins, ...wsAllowedOrigins],
+          frameAncestors,
+          upgradeInsecureRequests: isProduction ? [] : null,
+        },
+      },
       crossOriginEmbedderPolicy: false,
-      crossOriginResourcePolicy: { policy: 'cross-origin' },
-      frameguard: false,
+      crossOriginResourcePolicy: { policy: 'same-origin' },
+      frameguard: denyFraming ? { action: 'deny' } : false,
     })
   );
 
-  const allowedOrigins = buildAllowedOrigins();
   const corsOptionsDelegate: CorsOptionsDelegate<Request> = (req, callback) => {
     const origin = req.headers.origin;
     if (!origin) {
+      // Omit Access-Control-Allow-Origin when Origin header is absent.
       callback(null, {
-        origin: true,
-        credentials: true,
+        origin: false,
+        credentials: false,
         methods: ['GET', 'POST', 'OPTIONS'],
         allowedHeaders: ['Content-Type', 'Authorization', 'X-Requested-With'],
       });
       return;
     }
-    const allowed = isOriginAllowed(origin, req.headers.host, allowedOrigins);
+    const allowed = isOriginAllowed(origin, req.headers.host, allowedOrigins, req.secure);
     callback(null, {
       origin: allowed,
       credentials: true,
@@ -273,6 +558,22 @@ async function startServer(): Promise<void> {
     message: { error: 'Too many avatar requests. Please slow down.' },
   });
 
+  const leaderboardLimiter = rateLimit({
+    windowMs: 60_000,
+    limit: 60,
+    standardHeaders: true,
+    legacyHeaders: false,
+    message: { error: 'Too many leaderboard requests. Please slow down.' },
+  });
+
+  const roomLookupLimiter = rateLimit({
+    windowMs: 60_000,
+    limit: 20,
+    standardHeaders: true,
+    legacyHeaders: false,
+    message: { error: 'Too many room lookups. Please slow down.' },
+  });
+
   const authLimiter = rateLimit({
     windowMs: 15 * 60_000,
     limit: 15,
@@ -297,7 +598,6 @@ async function startServer(): Promise<void> {
     message: { error: 'Too many run submissions. Please wait a moment.' },
   });
 
-  // DB init with retry backoff so transient Turso cold-start errors recover automatically
   let dbReady = false;
   let dbInitInFlight: Promise<void> | null = null;
   let dbRetryDelayMs = DB_RETRY_BASE_MS;
@@ -315,6 +615,7 @@ async function startServer(): Promise<void> {
           dbReady = true;
           dbRetryDelayMs = DB_RETRY_BASE_MS;
           dbNextRetryAt = 0;
+          startMaintenancePruning();
         })
         .catch((err) => {
           console.error('Database initialization failed:', err);
@@ -331,16 +632,15 @@ async function startServer(): Promise<void> {
 
   void ensureDbInit();
 
-  // === Health (never leaks internal DB error messages) ===
   app.get('/api/health', (_req, res) => {
     res.setHeader('Cache-Control', 'no-store');
-    res.json({ ok: true, dbReady, dbMode: getDbMode() });
+    res.json({ status: 'ok' });
   });
 
   app.use('/api', apiLimiter);
   app.use('/api', compressJsonMiddleware);
 
-  // Ensure DB initialization has succeeded before handling stateful API routes
+  // Wait for DB init before stateful routes.
   app.use('/api', async (_req, res, next) => {
     const ready = await ensureDbInit();
     if (!ready) {
@@ -350,7 +650,7 @@ async function startServer(): Promise<void> {
     next();
   });
 
-  // CSRF check for cookie-authenticated state-changing API requests (never trusts X-Forwarded-Host)
+  // CSRF check for cookie-authenticated mutations.
   app.use('/api', (req, res, next) => {
     const isMutation =
       req.method === 'POST' ||
@@ -366,30 +666,36 @@ async function startServer(): Promise<void> {
 
   app.use(express.json({ limit: '256kb' }));
 
-  // === Cacheable Avatar Asset Route ===
+  // Avatars (cross-origin CORP scoped strictly here)
   app.get('/api/avatars/:userId', avatarLimiter, async (req, res) => {
+    res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Content-Security-Policy', 'sandbox');
     try {
       const userId = Number(req.params.userId);
       if (!Number.isInteger(userId) || userId <= 0) {
+        res.setHeader('Cache-Control', 'no-store');
         res.status(400).end();
         return;
       }
       const record = await getUserAvatarRecord(userId);
+      if (!record.avatar) {
+        res.setHeader('Cache-Control', 'no-store');
+        res.status(404).end();
+        return;
+      }
+
       res.setHeader('ETag', record.etag);
       res.setHeader('Cache-Control', 'public, max-age=86400, stale-while-revalidate=604800');
-      res.setHeader('X-Content-Type-Options', 'nosniff');
-      res.setHeader('Content-Security-Policy', 'sandbox');
-
       if (req.headers['if-none-match'] === record.etag) {
         res.status(304).end();
         return;
       }
-      if (!record.avatar) {
-        res.status(404).end();
-        return;
-      }
+
       const decoded = decodeAvatarToBytes(record.avatar);
       if (!decoded) {
+        res.removeHeader('ETag');
+        res.setHeader('Cache-Control', 'no-store');
         res.status(404).end();
         return;
       }
@@ -398,11 +704,12 @@ async function startServer(): Promise<void> {
       res.end(decoded.body);
     } catch (err) {
       console.error('Avatar fetch error:', err);
+      res.setHeader('Cache-Control', 'no-store');
       res.status(500).end();
     }
   });
 
-  // === Authentication Routes ===
+  // Auth
   app.post('/api/auth/register', authLimiter, async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     try {
@@ -411,15 +718,15 @@ async function startServer(): Promise<void> {
         res.status(400).json({ error: uCheck.error });
         return;
       }
-      const pCheck = validatePassword(req.body?.password);
+      const pCheck = validatePassword(req.body?.password, 'set');
       if (!pCheck.ok) {
         res.status(400).json({ error: pCheck.error });
         return;
       }
 
       const rawAvatar = req.body?.avatar;
-      if (!isValidAvatarWithMagicBytes(rawAvatar)) {
-        res.status(400).json({ error: 'Invalid profile picture format or size.' });
+      if (!isValidAvatarWithStructure(rawAvatar)) {
+        res.status(400).json({ error: 'Invalid profile picture format or dimensions.' });
         return;
       }
       const avatar = typeof rawAvatar === 'string' && rawAvatar.length > 0 ? rawAvatar : null;
@@ -451,10 +758,10 @@ async function startServer(): Promise<void> {
 
       res.status(201).json({
         token,
-        sessionId,
         user: userPayload,
       });
     } catch (err) {
+      if (handleScryptBusy(err, res)) return;
       const msg = err instanceof Error ? err.message : String(err);
       if (/UNIQUE constraint|SQLITE_CONSTRAINT/i.test(msg)) {
         res.status(409).json({ error: 'That username is already taken.' });
@@ -473,18 +780,38 @@ async function startServer(): Promise<void> {
         res.status(400).json({ error: 'Enter a valid username and password.' });
         return;
       }
-      const password = typeof req.body?.password === 'string' ? req.body.password : '';
-      if (!password) {
-        res.status(400).json({ error: 'Password is required.' });
+      const pCheck = validatePassword(req.body?.password, 'login');
+      if (!pCheck.ok) {
+        res.status(400).json({ error: 'Enter a valid username and password.' });
         return;
       }
 
-      const user = await findUserByUsernameLower(uCheck.username.toLowerCase());
-      if (!user || !(await verifyPassword(password, user.password_hash))) {
+      const usernameLower = uCheck.username.toLowerCase();
+      const lockoutKey = `login:${usernameLower}`;
+      const waitMs = getAccountLockRemainingMs(lockoutKey);
+      if (waitMs > 0) {
+        res.setHeader('Retry-After', String(Math.ceil(waitMs / 1000)));
+        res.status(429).json({ error: 'Too many failed attempts for this account. Please wait.' });
+        return;
+      }
+
+      const user = await findUserByUsernameLower(usernameLower);
+      if (!user) {
+        // Constant-ish timing when user does not exist.
+        await verifyDummyPassword(pCheck.password);
+        recordAccountFailure(lockoutKey);
         res.status(401).json({ error: 'Invalid username or password.' });
         return;
       }
 
+      const valid = await verifyPassword(pCheck.password, user.password_hash);
+      if (!valid) {
+        recordAccountFailure(lockoutKey);
+        res.status(401).json({ error: 'Invalid username or password.' });
+        return;
+      }
+
+      clearAccountFailures(lockoutKey);
       const sessionId = await createPersistentSession(user.id);
       setSessionCookie(req, res, sessionId);
       const token = signAuthToken({
@@ -495,10 +822,10 @@ async function startServer(): Promise<void> {
       const userPayload = await getFullUserPayload(user);
       res.json({
         token,
-        sessionId,
         user: userPayload,
       });
     } catch (err) {
+      if (handleScryptBusy(err, res)) return;
       console.error('Login error:', err);
       res.status(500).json({ error: 'Unable to sign in right now.' });
     }
@@ -518,25 +845,33 @@ async function startServer(): Promise<void> {
         disconnectSessionSockets(idHash);
       };
 
-      // Single-device logout: revoke only the current session without killing other devices.
+      // Always revoke the cookie session whenever present.
+      if (cookieSession) {
+        const cookieHash = hashSessionId(cookieSession);
+        tasks.push(revokeSessionId(cookieSession));
+        disconnectHashOnce(cookieHash);
+      }
+
       if (req.sessionIdHash) {
         tasks.push(deleteSessionByHash(req.sessionIdHash));
         disconnectHashOnce(req.sessionIdHash);
       } else if (bearer) {
-        // Explicit Authorization header takes precedence; do not revoke an unrelated cookie session.
         tasks.push(revokeSessionId(bearer));
         disconnectHashOnce(hashSessionId(bearer));
-      } else if (cookieSession) {
-        tasks.push(revokeSessionId(cookieSession));
-        disconnectHashOnce(hashSessionId(cookieSession));
       }
 
-      if (cookieSession && (!bearer || bearer === cookieSession)) {
-        const cookieHash = hashSessionId(cookieSession);
-        if (!disconnectedHashes.has(cookieHash)) {
-          tasks.push(revokeSessionId(cookieSession));
-          disconnectHashOnce(cookieHash);
-        }
+      // Single-device logout: revoke only the current session and its sockets.
+      // Only rotate token_version (global revocation) if authenticated purely by a stateless HMAC bearer token.
+      const usedStatelessBearerOnly =
+        Boolean(req.user?.id) && req.authSource === 'bearer' && !req.sessionIdHash && !cookieSession;
+      if (usedStatelessBearerOnly && req.user?.id) {
+        tasks.push(
+          incrementTokenVersion(req.user.id).then(() => {
+            invalidateTokenVersionCache(req.user!.id);
+          })
+        );
+        activeSoloRuns.delete(req.user.id);
+        disconnectUserSockets(req.user.id);
       }
 
       await Promise.allSettled(tasks);
@@ -561,11 +896,6 @@ async function startServer(): Promise<void> {
         res.status(401).json({ error: 'Account not found.' });
         return;
       }
-      const bearer = extractBearerToken(req);
-      const cookieSession = extractSessionCookie(req);
-      if (!cookieSession && bearer && req.sessionIdHash) {
-        setSessionCookie(req, res, bearer);
-      }
       const token = signAuthToken({
         id: dbUser.id,
         username: dbUser.username,
@@ -574,11 +904,6 @@ async function startServer(): Promise<void> {
       const userPayload = await getFullUserPayload(dbUser);
       res.json({
         token,
-        ...(cookieSession
-          ? { sessionId: cookieSession }
-          : bearer && req.sessionIdHash
-            ? { sessionId: bearer }
-            : {}),
         user: userPayload,
       });
     } catch (err) {
@@ -607,8 +932,8 @@ async function startServer(): Promise<void> {
       }
 
       const rawAvatar = req.body?.avatar;
-      if (!isValidAvatarWithMagicBytes(rawAvatar)) {
-        res.status(400).json({ error: 'Invalid profile picture format or size.' });
+      if (!isValidAvatarWithStructure(rawAvatar)) {
+        res.status(400).json({ error: 'Invalid profile picture format or dimensions.' });
         return;
       }
       const avatar = typeof rawAvatar === 'string' && rawAvatar.length > 0 ? rawAvatar : null;
@@ -625,13 +950,23 @@ async function startServer(): Promise<void> {
       let nextPasswordHash: string | undefined;
       const newPasswordRaw = typeof req.body?.newPassword === 'string' ? req.body.newPassword : '';
       if (newPasswordRaw.length > 0) {
+        const pwCheckKey = `pwchange:${dbUser.id}`;
+        const waitMs = getAccountLockRemainingMs(pwCheckKey);
+        if (waitMs > 0) {
+          res.setHeader('Retry-After', String(Math.ceil(waitMs / 1000)));
+          res.status(429).json({ error: 'Too many failed password checks. Please wait.' });
+          return;
+        }
         const currentPassword =
           typeof req.body?.currentPassword === 'string' ? req.body.currentPassword : '';
         if (!currentPassword || !(await verifyPassword(currentPassword, dbUser.password_hash))) {
+          recordAccountFailure(pwCheckKey);
           res.status(401).json({ error: 'Current password is incorrect.' });
           return;
         }
-        const pCheck = validatePassword(newPasswordRaw);
+        clearAccountFailures(pwCheckKey);
+
+        const pCheck = validatePassword(newPasswordRaw, 'set');
         if (!pCheck.ok) {
           res.status(400).json({ error: pCheck.error });
           return;
@@ -653,13 +988,19 @@ async function startServer(): Promise<void> {
         return;
       }
 
-      let nextSessionId: string | undefined;
       if (nextPasswordHash) {
-        // updateUserProfile already atomically bumped token_version and deleted old sessions.
         invalidateTokenVersionCache(updated.id);
+        activeSoloRuns.delete(updated.id);
         disconnectUserSockets(updated.id);
-        nextSessionId = await createPersistentSession(updated.id);
+        const nextSessionId = await createPersistentSession(updated.id);
         setSessionCookie(req, res, nextSessionId);
+      } else {
+        const avatarRecord = await getUserAvatarRecord(updated.id);
+        updateConnectedUserProfile(updated.id, {
+          username: updated.username,
+          avatar: formatPublicAvatar(updated.id, avatarRecord.avatar, avatarRecord.etag),
+          isFounder: Boolean(updated.is_founder),
+        });
       }
 
       const token = signAuthToken({
@@ -670,10 +1011,10 @@ async function startServer(): Promise<void> {
       const userPayload = await getFullUserPayload(updated);
       res.json({
         token,
-        ...(nextSessionId ? { sessionId: nextSessionId } : {}),
         user: userPayload,
       });
     } catch (err) {
+      if (handleScryptBusy(err, res)) return;
       const msg = err instanceof Error ? err.message : String(err);
       if (/UNIQUE constraint|SQLITE_CONSTRAINT/i.test(msg)) {
         res.status(409).json({ error: 'That username is already taken.' });
@@ -684,7 +1025,7 @@ async function startServer(): Promise<void> {
     }
   });
 
-  // === Cloud Garage, Upgrades, Career & Missions ===
+  // Garage & career
   app.get('/api/career', requireAuth, async (req: AuthenticatedRequest, res) => {
     res.setHeader('Cache-Control', 'no-store');
     try {
@@ -715,6 +1056,7 @@ async function startServer(): Promise<void> {
   });
 
   app.post('/api/garage', requireAuth, async (req: AuthenticatedRequest, res) => {
+    res.setHeader('Cache-Control', 'no-store');
     try {
       if (!req.user) {
         res.status(401).json({ error: 'Authentication required.' });
@@ -748,6 +1090,7 @@ async function startServer(): Promise<void> {
   });
 
   app.post('/api/garage/upgrade', requireAuth, async (req: AuthenticatedRequest, res) => {
+    res.setHeader('Cache-Control', 'no-store');
     try {
       if (!req.user) {
         res.status(401).json({ error: 'Authentication required.' });
@@ -771,6 +1114,7 @@ async function startServer(): Promise<void> {
   });
 
   app.post('/api/garage/unlock', requireAuth, async (req: AuthenticatedRequest, res) => {
+    res.setHeader('Cache-Control', 'no-store');
     try {
       if (!req.user) {
         res.status(401).json({ error: 'Authentication required.' });
@@ -795,6 +1139,7 @@ async function startServer(): Promise<void> {
   });
 
   app.post('/api/settings', requireAuth, async (req: AuthenticatedRequest, res) => {
+    res.setHeader('Cache-Control', 'no-store');
     try {
       if (!req.user) {
         res.status(401).json({ error: 'Authentication required.' });
@@ -816,7 +1161,7 @@ async function startServer(): Promise<void> {
     }
   });
 
-  // === Signed Run Session Issuance (Solo only; MP tokens are minted in server/rooms.ts) ===
+  // Runs (MP tokens are issued in server/rooms.ts)
   app.post('/api/runs/start', runActionLimiter, requireAuth, async (req: AuthenticatedRequest, res) => {
     res.setHeader('Cache-Control', 'no-store');
     try {
@@ -853,6 +1198,10 @@ async function startServer(): Promise<void> {
         gameMode,
         isMultiplayer: false,
       });
+      const verified = verifyRunToken(issued.runToken, dbUser.id);
+      if (verified.ok) {
+        trackActiveSoloRun(dbUser.id, verified.payload.nonce, issued.expiresAt);
+      }
 
       res.status(201).json({
         runToken: issued.runToken,
@@ -867,7 +1216,6 @@ async function startServer(): Promise<void> {
 
   app.post('/api/runs/settle', runActionLimiter, requireAuth, async (req: AuthenticatedRequest, res) => {
     res.setHeader('Cache-Control', 'no-store');
-    let consumedNonce: string | null = null;
     try {
       if (!req.user) {
         res.status(401).json({ error: 'Authentication required.' });
@@ -944,10 +1292,16 @@ async function startServer(): Promise<void> {
         return;
       }
 
+      if (!tokenCheck.payload.mp && !isActiveSoloRunNonce(dbUser.id, tokenCheck.payload.nonce)) {
+        res.status(409).json({ error: 'Run token has been replaced by a newer run or expired.' });
+        return;
+      }
+
       if (tokenCheck.payload.mp) {
         const mpCheck = verifyMultiplayerRun({
           userId: dbUser.id,
           roomCode: tokenCheck.payload.room,
+          matchId: tokenCheck.payload.matchId,
           carSpec,
           gameMode,
           startedAt: tokenCheck.payload.iat,
@@ -1007,7 +1361,7 @@ async function startServer(): Promise<void> {
         tokenCheck.payload.nonce,
         'settle',
         dbUser.id,
-        tokenCheck.payload.iat + MAX_RUN_DURATION_MS,
+        tokenCheck.payload.iat + getMaxRunDurationMs(tokenCheck.payload.mode),
         payloadHash
       );
       if (nonceCheck.ok === false) {
@@ -1019,9 +1373,8 @@ async function startServer(): Promise<void> {
         });
         return;
       }
-      consumedNonce = tokenCheck.payload.nonce;
 
-      // Always derive run_key server-side from the verified nonce; ignore any client runKey.
+      // Derive run_key from the verified nonce. Do not release nonce on ambiguous DB errors.
       const serverRunKey = `run_${dbUser.id}_${tokenCheck.payload.nonce}`;
       const settled = await settleUserRun({
         userId: dbUser.id,
@@ -1042,12 +1395,8 @@ async function startServer(): Promise<void> {
         res.status(404).json({ error: 'Account not found.' });
         return;
       }
-      consumedNonce = null;
       res.json(settled);
     } catch (err) {
-      if (consumedNonce) {
-        void releaseRunNonce(consumedNonce, 'settle').catch(() => {});
-      }
       const status = (err as { status?: number })?.status;
       if (status === 409) {
         res.status(409).json({ error: 'Run settlement conflicted with another update. Please retry.' });
@@ -1058,8 +1407,9 @@ async function startServer(): Promise<void> {
     }
   });
 
-  // === Leaderboard & Ghost Routes ===
-  app.get('/api/leaderboard', optionalAuth, async (req: AuthenticatedRequest, res) => {
+  // Leaderboard & ghosts
+  app.get('/api/leaderboard', leaderboardLimiter, optionalAuth, async (req: AuthenticatedRequest, res) => {
+    res.setHeader('Cache-Control', 'no-store');
     try {
       const rawCar = typeof req.query.car === 'string' ? req.query.car : 'all';
       const carFilter =
@@ -1077,7 +1427,8 @@ async function startServer(): Promise<void> {
     }
   });
 
-  app.get('/api/ghost', async (req, res) => {
+  app.get('/api/ghost', leaderboardLimiter, async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
     try {
       const rawMode = typeof req.query.mode === 'string' ? req.query.mode : 'classic';
       const gameMode: SoloGameMode = VALID_GAME_MODES.has(rawMode as SoloGameMode)
@@ -1093,7 +1444,7 @@ async function startServer(): Promise<void> {
   });
 
   app.post('/api/leaderboard', runActionLimiter, requireAuth, async (req: AuthenticatedRequest, res) => {
-    let consumedNonce: string | null = null;
+    res.setHeader('Cache-Control', 'no-store');
     try {
       if (!req.user) {
         res.status(401).json({ error: 'Authentication required.' });
@@ -1166,10 +1517,16 @@ async function startServer(): Promise<void> {
         return;
       }
 
+      if (!tokenCheck.payload.mp && !isActiveSoloRunNonce(dbUser.id, tokenCheck.payload.nonce)) {
+        res.status(409).json({ error: 'Run token has been replaced by a newer run or expired.' });
+        return;
+      }
+
       if (tokenCheck.payload.mp) {
         const mpCheck = verifyMultiplayerRun({
           userId: dbUser.id,
           roomCode: tokenCheck.payload.room,
+          matchId: tokenCheck.payload.matchId,
           carSpec,
           gameMode,
           startedAt: tokenCheck.payload.iat,
@@ -1212,6 +1569,35 @@ async function startServer(): Promise<void> {
         return;
       }
 
+      let ghostSamples: GhostSample[] | undefined;
+      if (Array.isArray(req.body?.ghostSamples)) {
+        const sanitized = sanitizeGhostSamples(req.body.ghostSamples);
+        if (sanitized.length > 0) {
+          ghostSamples = sanitized;
+        }
+      }
+
+      // Require ghost replay samples for ranked solo leaderboard submissions.
+      if (mode === 'solo') {
+        if (!ghostSamples || ghostSamples.length < 4) {
+          res.status(400).json({ error: 'Ghost replay telemetry is required for ranked solo runs.' });
+          return;
+        }
+        const ghostCheck = validateGhostReplayConsistency({
+          ghostSamples,
+          carSpec,
+          upgrades: authoritativeUpgrades,
+          gameMode,
+          elapsedMs: tokenCheck.elapsedMs,
+          distanceKm: cleanDistanceKm,
+          sector: cleanSector,
+        });
+        if (ghostCheck.ok === false) {
+          res.status(400).json({ error: ghostCheck.error });
+          return;
+        }
+      }
+
       const payloadHash = hashRunMetrics({
         carSpec,
         gameMode,
@@ -1229,7 +1615,7 @@ async function startServer(): Promise<void> {
         tokenCheck.payload.nonce,
         'leaderboard',
         dbUser.id,
-        tokenCheck.payload.iat + MAX_RUN_DURATION_MS,
+        tokenCheck.payload.iat + getMaxRunDurationMs(tokenCheck.payload.mode),
         payloadHash
       );
       if (nonceCheck.ok === false) {
@@ -1240,12 +1626,6 @@ async function startServer(): Promise<void> {
               : 'This run has already been submitted.',
         });
         return;
-      }
-      consumedNonce = tokenCheck.payload.nonce;
-
-      let ghostSamples: GhostSample[] | undefined;
-      if (Array.isArray(req.body?.ghostSamples)) {
-        ghostSamples = sanitizeGhostSamples(req.body.ghostSamples);
       }
 
       const { id, updated } = await insertScore({
@@ -1263,8 +1643,6 @@ async function startServer(): Promise<void> {
         ghostCustomization: req.body?.ghostCustomization as CarCustomization | undefined,
         ghostSamples,
       });
-
-      consumedNonce = null;
 
       if (!updated) {
         res.status(201).json({
@@ -1303,18 +1681,28 @@ async function startServer(): Promise<void> {
         garage: summary.garage,
       });
     } catch (err) {
-      if (consumedNonce) {
-        void releaseRunNonce(consumedNonce, 'leaderboard').catch(() => {});
-      }
       console.error('Leaderboard submit error:', err);
       res.status(500).json({ error: 'Unable to save score right now.' });
     }
   });
 
-  // === Room Check ===
-  app.get('/api/rooms/:code', (req, res) => {
-    const code = String(req.params.code || '');
-    res.json(roomExists(code));
+  // Rooms (authenticated & rate-limited to avoid unauthenticated enumeration)
+  app.get('/api/rooms/:code', roomLookupLimiter, requireAuth, (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const code = String(req.params.code || '').trim().toUpperCase();
+    if (!/^[A-Z0-9]{4,12}$/.test(code)) {
+      res.json({ exists: false });
+      return;
+    }
+    const info = roomExists(code);
+    if (!info.exists) {
+      res.json({ exists: false });
+      return;
+    }
+    res.json({
+      exists: true,
+      joinable: info.status === 'LOBBY' && (info.playerCount ?? 0) < 4,
+    });
   });
 
   const server = http.createServer(app);
@@ -1329,11 +1717,48 @@ async function startServer(): Promise<void> {
     app.use(vite.middlewares);
   } else {
     const distDir = path.resolve(process.cwd(), 'dist');
+    const indexPath = path.join(distDir, 'index.html');
     app.use(express.static(distDir));
-    app.get('/{*path}', (_req, res) => {
-      res.sendFile(path.join(distDir, 'index.html'));
+    app.use((req, res) => {
+      if (req.path === '/api' || req.path.startsWith('/api/')) {
+        res.status(404).json({ error: 'Not found.' });
+        return;
+      }
+      if (req.path === '/ws' || req.path.startsWith('/ws/')) {
+        res.status(404).type('text/plain').send('Not Found');
+        return;
+      }
+      if ((req.method !== 'GET' && req.method !== 'HEAD') || path.posix.extname(req.path)) {
+        res.status(404).type('text/plain').send('Not Found');
+        return;
+      }
+      res.status(200).sendFile(indexPath);
     });
   }
+
+  // Global JSON error handler (prevents HTML stack traces on malformed JSON or oversized payloads).
+  app.use((err: unknown, req: Request, res: Response, _next: NextFunction) => {
+    const e = err as { type?: string; status?: number; statusCode?: number };
+    const status = e?.status ?? e?.statusCode ?? 500;
+    if (res.headersSent) return;
+
+    if (e?.type === 'entity.too.large' || status === 413) {
+      res.status(413).json({ error: 'Request payload is too large.' });
+      return;
+    }
+    if (err instanceof SyntaxError && (e?.type === 'entity.parse.failed' || status === 400)) {
+      res.status(400).json({ error: 'Malformed JSON request body.' });
+      return;
+    }
+    if (handleScryptBusy(err, res)) return;
+
+    console.error('Unhandled Express error:', req.method, req.path, err);
+    if (req.path.startsWith('/api/')) {
+      res.status(500).json({ error: 'Unexpected server error.' });
+      return;
+    }
+    res.status(500).type('text/plain').send('Internal Server Error');
+  });
 
   server.on('error', (err) => {
     console.error('HTTP server error:', err);
@@ -1344,24 +1769,29 @@ async function startServer(): Promise<void> {
     console.log(`Redline Runner server listening on http://0.0.0.0:${PORT}`);
   });
 
-  const shutdown = (signal: string) => {
+  let shuttingDown = false;
+  const shutdown = (signal: string, exitCode = 0) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
     console.log(`Received ${signal}, shutting down gracefully...`);
+    stopMaintenancePruning();
     closeMultiplayerWebSocket();
     server.close(() => {
-      process.exit(0);
+      process.exit(exitCode);
     });
-    setTimeout(() => process.exit(0), 5000).unref();
+    setTimeout(() => process.exit(exitCode), 5000).unref();
   };
-  process.on('SIGTERM', () => shutdown('SIGTERM'));
-  process.on('SIGINT', () => shutdown('SIGINT'));
+
+  process.on('SIGTERM', () => shutdown('SIGTERM', 0));
+  process.on('SIGINT', () => shutdown('SIGINT', 0));
+  process.on('uncaughtException', (err) => {
+    console.error('Fatal uncaught exception:', err);
+    shutdown('uncaughtException', 1);
+  });
 }
 
 process.on('unhandledRejection', (reason) => {
   console.error('Unhandled promise rejection:', reason);
-});
-
-process.on('uncaughtException', (err) => {
-  console.error('Uncaught exception:', err);
 });
 
 startServer().catch((err) => {

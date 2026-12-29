@@ -9,6 +9,7 @@ export type SpoilerStyle = 'none' | 'lip' | 'gt_wing' | 'twin_aero';
 export type WheelStyle = 'alloy' | 'mesh' | 'carbon' | 'gold';
 
 export const MIN_SPEED_LIMIT_KMH = 120;
+export const MAX_SPEED_LIMIT_KMH = 420;
 
 export interface CarCustomization {
   paintColor: string;
@@ -118,7 +119,7 @@ function makeCar(
 }
 
 export const CAR_SPECS: CarSpec[] = [
-  // === 1. STREET TUNERS (5) ===
+  // Street Tuners
   makeCar({
     id: 'apex',
     name: 'Apex GT-R',
@@ -340,7 +341,7 @@ export const CAR_SPECS: CarSpec[] = [
     armorRating: 3,
   }),
 
-  // === 2. DRIFT LEGENDS (10) ===
+  // Drift Legends
   makeCar({
     id: 'drift',
     name: 'Kurogane S15',
@@ -562,7 +563,7 @@ export const CAR_SPECS: CarSpec[] = [
     armorRating: 3,
   }),
 
-  // === 3. GRAND TOURERS (9) ===
+  // Grand Tourers
   makeCar({
     id: 'cobra_gt',
     name: 'Cobra GT-500',
@@ -762,7 +763,7 @@ export const CAR_SPECS: CarSpec[] = [
     armorRating: 4,
   }),
 
-  // === 4. TRACK SUPERCARS (9) ===
+  // Track Supercars
   makeCar({
     id: 'hyper_f40',
     name: 'Corsa F-40',
@@ -962,7 +963,7 @@ export const CAR_SPECS: CarSpec[] = [
     armorRating: 3,
   }),
 
-  // === 5. PURSUIT & HEAVY (8) ===
+  // Pursuit & Heavy
   makeCar({
     id: 'interceptor',
     name: 'Vanguard V8',
@@ -1143,7 +1144,7 @@ export const CAR_SPECS: CarSpec[] = [
 
 export const VALID_CAR_IDS = new Set(CAR_SPECS.map((c) => c.id));
 
-// One free starter vehicle per class so every category is playable from day one
+// One free starter car per class.
 export const STARTER_CAR_IDS: string[] = ['apex', 'drift', 'cobra_gt', 'hyper_f40', 'interceptor'];
 const STARTER_CAR_SET = new Set(STARTER_CAR_IDS);
 
@@ -1240,7 +1241,9 @@ export function sanitizeCustomization(
   const rawLimit = raw?.speedLimitKmh;
   const speedLimitKmh =
     typeof rawLimit === 'number' && Number.isFinite(rawLimit)
-      ? Math.max(MIN_SPEED_LIMIT_KMH, Math.round(rawLimit))
+      ? Math.max(MIN_SPEED_LIMIT_KMH, 
+        Math.min(MAX_SPEED_LIMIT_KMH, 
+        Math.round(rawLimit)))
       : undefined;
 
   return {
