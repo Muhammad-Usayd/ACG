@@ -38,6 +38,7 @@ import {
   verifyRunToken,
 } from './server/auth.ts';
 import {
+  clearActiveSoloRun,
   consumeRunNonce,
   createUser,
   deleteSessionByHash,
@@ -45,6 +46,7 @@ import {
   findUserById,
   findUserByUsernameLower,
   formatPublicAvatar,
+  getActiveSoloRun,
   getFullUserPayload,
   getLeaderboardData,
   getTopGhostReplay,
@@ -61,6 +63,7 @@ import {
   stopMaintenancePruning,
   unlockUserCar,
   updateUserProfile,
+  upsertActiveSoloRun,
 } from './server/db.ts';
 import {
   attachMultiplayerWebSocket,
@@ -97,12 +100,21 @@ const MAX_AVATAR_DIMENSION_PX = 512;
 const DB_RETRY_BASE_MS = 5_000;
 const DB_RETRY_MAX_MS = 30_000;
 
-// Enforce 1 active solo run token per user (in-memory for single-instance deployment).
+// Enforce 1 active solo run token per user (L1 memory cache backed by active_solo_runs table).
 const MAX_ACTIVE_SOLO_RUNS = 10_000;
-const activeSoloRuns = new Map<number, { nonce: string; expiresAt: number }>();
+const activeSoloRuns = new Map<number, { nonce: string; startedAt: number; expiresAt: number }>();
 
-function trackActiveSoloRun(userId: number, nonce: string, expiresAt: number): void {
+function cacheActiveSoloRun(
+  userId: number,
+  nonce: string,
+  startedAt: number,
+  expiresAt: number
+): void {
   const now = Date.now();
+  const current = activeSoloRuns.get(userId);
+  if (current && current.expiresAt > now && startedAt < current.startedAt) {
+    return;
+  }
   if (activeSoloRuns.size >= MAX_ACTIVE_SOLO_RUNS && !activeSoloRuns.has(userId)) {
     for (const [uid, entry] of activeSoloRuns.entries()) {
       if (entry.expiresAt <= now) activeSoloRuns.delete(uid);
@@ -113,17 +125,38 @@ function trackActiveSoloRun(userId: number, nonce: string, expiresAt: number): v
     }
   }
   activeSoloRuns.delete(userId);
-  activeSoloRuns.set(userId, { nonce, expiresAt });
+  activeSoloRuns.set(userId, { nonce, startedAt, expiresAt });
 }
 
-function isActiveSoloRunNonce(userId: number, nonce: string): boolean {
+async function trackActiveSoloRun(
+  userId: number,
+  nonce: string,
+  startedAt: number,
+  expiresAt: number
+): Promise<void> {
+  cacheActiveSoloRun(userId, nonce, startedAt, expiresAt);
+  await upsertActiveSoloRun(userId, nonce, startedAt, expiresAt);
+}
+
+async function isActiveSoloRunNonce(userId: number, nonce: string): Promise<boolean> {
+  const now = Date.now();
   const entry = activeSoloRuns.get(userId);
-  if (!entry) return false;
-  if (entry.expiresAt <= Date.now()) {
+  if (entry) {
+    if (entry.expiresAt <= now) {
+      activeSoloRuns.delete(userId);
+    } else if (entry.nonce === nonce) {
+      return true;
+    }
+  }
+
+  const stored = await getActiveSoloRun(userId);
+  if (!stored) {
     activeSoloRuns.delete(userId);
     return false;
   }
-  return entry.nonce === nonce;
+  activeSoloRuns.delete(userId);
+  activeSoloRuns.set(userId, stored);
+  return stored.nonce === nonce;
 }
 
 // Per-account progressive cooldown for password checks (login & profile password change).
@@ -871,6 +904,7 @@ async function startServer(): Promise<void> {
           })
         );
         activeSoloRuns.delete(req.user.id);
+        tasks.push(clearActiveSoloRun(req.user.id));
         disconnectUserSockets(req.user.id);
       }
 
@@ -991,6 +1025,7 @@ async function startServer(): Promise<void> {
       if (nextPasswordHash) {
         invalidateTokenVersionCache(updated.id);
         activeSoloRuns.delete(updated.id);
+        await clearActiveSoloRun(updated.id);
         disconnectUserSockets(updated.id);
         const nextSessionId = await createPersistentSession(updated.id);
         setSessionCookie(req, res, nextSessionId);
@@ -1198,10 +1233,7 @@ async function startServer(): Promise<void> {
         gameMode,
         isMultiplayer: false,
       });
-      const verified = verifyRunToken(issued.runToken, dbUser.id);
-      if (verified.ok) {
-        trackActiveSoloRun(dbUser.id, verified.payload.nonce, issued.expiresAt);
-      }
+      await trackActiveSoloRun(dbUser.id, issued.nonce, issued.startedAt, issued.expiresAt);
 
       res.status(201).json({
         runToken: issued.runToken,
@@ -1292,7 +1324,7 @@ async function startServer(): Promise<void> {
         return;
       }
 
-      if (!tokenCheck.payload.mp && !isActiveSoloRunNonce(dbUser.id, tokenCheck.payload.nonce)) {
+      if (!tokenCheck.payload.mp && !(await isActiveSoloRunNonce(dbUser.id, tokenCheck.payload.nonce))) {
         res.status(409).json({ error: 'Run token has been replaced by a newer run or expired.' });
         return;
       }
@@ -1517,7 +1549,7 @@ async function startServer(): Promise<void> {
         return;
       }
 
-      if (!tokenCheck.payload.mp && !isActiveSoloRunNonce(dbUser.id, tokenCheck.payload.nonce)) {
+      if (!tokenCheck.payload.mp && !(await isActiveSoloRunNonce(dbUser.id, tokenCheck.payload.nonce))) {
         res.status(409).json({ error: 'Run token has been replaced by a newer run or expired.' });
         return;
       }
