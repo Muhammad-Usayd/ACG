@@ -1,7 +1,7 @@
 import './server/env.ts';
 import cors, { type CorsOptionsDelegate } from 'cors';
 import express, { type NextFunction, type Request, type Response } from 'express';
-import rateLimit from 'express-rate-limit';
+import { rateLimit } from 'express-rate-limit';
 import helmet from 'helmet';
 import http from 'http';
 import path from 'path';
