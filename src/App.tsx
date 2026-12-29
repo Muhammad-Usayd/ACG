@@ -1580,6 +1580,7 @@ export default function App() {
   }, [tiltEnabled]);
 
   const handleStartSolo = useCallback(() => {
+    if (engineRef.current?.getStatus() === 'PLAYING') return;
     setLastRunSummary(null);
     setLastSettlement(null);
     setScoreSaved(false);
@@ -1706,8 +1707,14 @@ export default function App() {
       setScoreError('Could not verify this run with the server. Start a new run to save your score.');
       return;
     }
-    void submitScoreToServer(authToken, lastRunSummary, runToken, authUserRef.current?.id);
-  }, [authToken, lastRunSummary, scoreSaved, submitScoreToServer]);
+    const uid = authUserRef.current?.id;
+    void (async () => {
+      if (!lastSettlement) {
+        await settleRunOnServer(authToken, lastRunSummary, runToken, uid);
+      }
+      await submitScoreToServer(authToken, lastRunSummary, runToken, uid);
+    })();
+  }, [authToken, lastRunSummary, lastSettlement, scoreSaved, settleRunOnServer, submitScoreToServer]);
 
   const handleQuickMatch = useCallback(
     (mode: SoloGameMode) => {
