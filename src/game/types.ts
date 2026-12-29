@@ -81,6 +81,8 @@ export {
 export type GameStatus = 'TITLE' | 'PLAYING' | 'PAUSED' | 'GAME_OVER' | 'MP_WAITING';
 
 export type { CarSpecId } from './vehicles';
+export type { ApiErrorCode, ApiErrorPayload } from './errorCodes';
+export { formatRunErrorMessage, isRetryableRunError } from './errorCodes';
 
 export type DeviceMode = 'auto' | 'mobile' | 'desktop';
 

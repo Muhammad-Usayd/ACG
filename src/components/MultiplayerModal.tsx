@@ -96,7 +96,12 @@ export const MultiplayerModal: React.FC<MultiplayerModalProps> = ({
   if (standings && room) {
     const modeLabel = SOLO_GAME_MODES.find((m) => m.id === room.gameMode)?.label ?? 'Classic';
     return (
-      <div className="fixed inset-0 z-30 flex items-center justify-center bg-[#090b10]/88 p-4 sm:p-6 overflow-y-auto">
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="mp-podium-title"
+        className="fixed inset-0 z-30 flex items-center justify-center bg-[#090b10]/88 p-4 sm:p-6 overflow-y-auto"
+      >
         <div className="w-full max-w-xl bg-[#12151d] border border-white/15 p-5 sm:p-8 flex flex-col gap-5 my-auto">
           <div className="flex items-start justify-between gap-4">
             <div className="flex items-center gap-3">
@@ -107,7 +112,10 @@ export const MultiplayerModal: React.FC<MultiplayerModalProps> = ({
                 <span className="text-[11px] font-medium tracking-[0.16em] text-[#94a3b8] uppercase">
                   Room {room.code} · {modeLabel} · Final Results
                 </span>
-                <h2 className="font-display text-3xl sm:text-4xl font-extrabold italic tracking-tight text-[#f5f2eb]">
+                <h2
+                  id="mp-podium-title"
+                  className="font-display text-3xl sm:text-4xl font-extrabold italic tracking-tight text-[#f5f2eb]"
+                >
                   Race Podium
                 </h2>
               </div>
@@ -224,14 +232,22 @@ export const MultiplayerModal: React.FC<MultiplayerModalProps> = ({
     const modeLabel = SOLO_GAME_MODES.find((m) => m.id === room.gameMode)?.label ?? 'Classic';
     const sortedPlayers = [...room.players].sort((a, b) => b.distanceKm - a.distanceKm);
     return (
-      <div className="fixed inset-0 z-30 flex items-center justify-center bg-[#090b10]/88 p-4 sm:p-6 overflow-y-auto">
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="mp-live-title"
+        className="fixed inset-0 z-30 flex items-center justify-center bg-[#090b10]/88 p-4 sm:p-6 overflow-y-auto"
+      >
         <div className="w-full max-w-xl bg-[#12151d] border border-white/15 p-5 sm:p-7 flex flex-col gap-4 my-auto">
           <div className="flex items-start justify-between gap-4">
             <div>
               <span className="text-[11px] font-medium tracking-[0.16em] text-[#f59e0b] uppercase">
                 Room {room.code} · {modeLabel} · Race In Progress
               </span>
-              <h2 className="font-display text-3xl sm:text-4xl font-extrabold italic tracking-tight text-[#f5f2eb] mt-1">
+              <h2
+                id="mp-live-title"
+                className="font-display text-3xl sm:text-4xl font-extrabold italic tracking-tight text-[#f5f2eb] mt-1"
+              >
                 Live Race
               </h2>
             </div>
@@ -274,7 +290,12 @@ export const MultiplayerModal: React.FC<MultiplayerModalProps> = ({
   if (room && room.status === 'LOBBY') {
     const modeLabel = SOLO_GAME_MODES.find((m) => m.id === room.gameMode)?.label ?? 'Classic';
     return (
-      <div className="fixed inset-0 z-30 flex items-center justify-center bg-[#090b10]/88 p-3 sm:p-6 overflow-y-auto">
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="mp-lobby-title"
+        className="fixed inset-0 z-30 flex items-center justify-center bg-[#090b10]/88 p-3 sm:p-6 overflow-y-auto"
+      >
         <div className="w-full max-w-2xl bg-[#12151d] border border-white/15 p-5 sm:p-7 flex flex-col gap-4 my-auto">
           <div className="flex items-start justify-between gap-4">
             <div>
@@ -282,7 +303,10 @@ export const MultiplayerModal: React.FC<MultiplayerModalProps> = ({
                 {room.isPublic ? 'Public Quick Match' : 'Private Room'} · {room.players.length}/4 Racers
               </span>
               <div className="flex flex-wrap items-baseline gap-3 mt-1">
-                <h2 className="font-display text-3xl sm:text-4xl font-extrabold italic tracking-tight text-[#f5f2eb]">
+                <h2
+                  id="mp-lobby-title"
+                  className="font-display text-3xl sm:text-4xl font-extrabold italic tracking-tight text-[#f5f2eb]"
+                >
                   Grid Lobby
                 </h2>
                 <span className="font-mono-num text-xl font-bold text-[#f59e0b] tracking-widest">
@@ -473,7 +497,12 @@ export const MultiplayerModal: React.FC<MultiplayerModalProps> = ({
   }
 
   return (
-    <div className="fixed inset-0 z-30 flex items-center justify-center bg-[#090b10]/88 p-4 sm:p-6 overflow-y-auto">
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="mp-hub-title"
+      className="fixed inset-0 z-30 flex items-center justify-center bg-[#090b10]/88 p-4 sm:p-6 overflow-y-auto"
+    >
       <div className="w-full max-w-md bg-[#12151d] border border-white/15 p-6 sm:p-8 flex flex-col gap-5 my-auto">
         <div className="flex items-start justify-between gap-4">
           <div className="flex items-center gap-3">
@@ -488,7 +517,10 @@ export const MultiplayerModal: React.FC<MultiplayerModalProps> = ({
                 />
                 <span>· Live Rooms</span>
               </span>
-              <h2 className="font-display text-3xl sm:text-4xl font-extrabold italic tracking-tight text-[#f5f2eb]">
+              <h2
+                id="mp-hub-title"
+                className="font-display text-3xl sm:text-4xl font-extrabold italic tracking-tight text-[#f5f2eb]"
+              >
                 Multiplayer
               </h2>
             </div>
@@ -537,8 +569,13 @@ export const MultiplayerModal: React.FC<MultiplayerModalProps> = ({
         </div>
 
         {!wsConnected && (
-          <div className="text-xs text-[#f59e0b] bg-[#f59e0b]/10 border border-[#f59e0b]/30 px-3 py-2">
-            Connecting to multiplayer server...
+          <div
+            role="status"
+            aria-live="polite"
+            className="text-xs text-[#f59e0b] bg-[#f59e0b]/10 border border-[#f59e0b]/30 px-3 py-2 flex items-center gap-2"
+          >
+            <span className="w-2 h-2 bg-[#f59e0b] animate-pulse shrink-0" />
+            <span>Connecting to multiplayer server...</span>
           </div>
         )}
 

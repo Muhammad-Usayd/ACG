@@ -109,7 +109,12 @@ export const LeaderboardModal: React.FC<LeaderboardModalProps> = ({
     CATEGORY_FILTER_TABS.find((tab) => tab.id === categoryFilter) ?? CATEGORY_FILTER_TABS[0];
 
   return (
-    <div className="fixed inset-0 z-30 flex items-center justify-center bg-[#090b10]/85 p-3 sm:p-6 overflow-y-auto">
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="leaderboard-title"
+      className="fixed inset-0 z-30 flex items-center justify-center bg-[#090b10]/85 p-3 sm:p-6 overflow-y-auto"
+    >
       <div className="w-full max-w-3xl bg-[#12151d] border border-white/15 p-4 sm:p-7 flex flex-col gap-3.5 my-auto max-h-[92dvh]">
         <div className="flex items-start justify-between gap-4">
           <div className="flex items-center gap-3">
@@ -120,7 +125,10 @@ export const LeaderboardModal: React.FC<LeaderboardModalProps> = ({
               <span className="text-[11px] font-medium tracking-[0.16em] text-[#94a3b8] uppercase">
                 {activeCategory.label} · {totalPlayers} Ranked {totalPlayers === 1 ? 'Driver' : 'Drivers'}
               </span>
-              <h2 className="font-display text-3xl sm:text-4xl font-extrabold italic tracking-tight text-[#f5f2eb]">
+              <h2
+                id="leaderboard-title"
+                className="font-display text-3xl sm:text-4xl font-extrabold italic tracking-tight text-[#f5f2eb]"
+              >
                 Leaderboard
               </h2>
             </div>
@@ -224,8 +232,28 @@ export const LeaderboardModal: React.FC<LeaderboardModalProps> = ({
 
         <div className="overflow-y-auto flex-1 min-h-[240px]">
           {loading ? (
-            <div className="border border-white/10 bg-[#0c0e12] p-10 text-center text-sm text-[#94a3b8]">
-              Loading {activeCategory.label} standings...
+            <div
+              aria-busy="true"
+              aria-label={`Loading ${activeCategory.label} standings`}
+              className="border border-white/10 bg-[#0c0e12] divide-y divide-white/5"
+            >
+              {Array.from({ length: 6 }).map((_, idx) => (
+                <div
+                  key={idx}
+                  className="px-3 py-3 flex items-center justify-between gap-3 animate-pulse"
+                >
+                  <div className="flex items-center gap-3 min-w-0 flex-1">
+                    <div className="h-4 w-8 bg-white/10 shrink-0" />
+                    <div className="h-6 w-6 bg-white/10 shrink-0" />
+                    <div className="flex flex-col gap-1.5 flex-1 max-w-[160px]">
+                      <div className="h-3.5 w-28 bg-white/12" />
+                      <div className="h-2.5 w-20 bg-white/8" />
+                    </div>
+                  </div>
+                  <div className="h-3.5 w-24 bg-white/10 hidden sm:block" />
+                  <div className="h-4 w-16 bg-white/12 shrink-0" />
+                </div>
+              ))}
             </div>
           ) : error ? (
             <div className="border border-white/10 bg-[#0c0e12] p-10 text-center text-sm text-[#ef4444]">

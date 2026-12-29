@@ -19,6 +19,7 @@ import {
 } from '../src/game/progression.ts';
 import {
   buildAllowedOrigins,
+  computeAuthoritativeMpMaxScore,
   extractSessionCookie,
   getClientIpFromRequest,
   getCurrentTokenVersion,
@@ -30,12 +31,22 @@ import {
   verifySessionId,
 } from './auth.ts';
 import {
+  deleteInstanceRooms,
+  deleteRoomDirectory,
   extractCloudGarage,
+  findOpenPublicRoomDirectory,
   findUserById,
+  getRoomDirectory,
   getUserPublicAvatar,
+  getVerifiedMultiplayerRun,
   isSessionHashValid,
   recordMultiplayerMatch,
+  upsertRoomDirectory,
+  upsertVerifiedMultiplayerRun,
 } from './db.ts';
+import { logWarn } from './logger.ts';
+import { recordMpDisconnect, recordMpMatchCompleted } from './metrics.ts';
+import { INSTANCE_ID, createRoomBus, type RoomBus } from './roomBus.ts';
 
 export type RoomStatus = 'LOBBY' | 'COUNTDOWN' | 'RACING' | 'FINISHED';
 
@@ -113,6 +124,8 @@ interface Room {
   startedPlayerCount: number;
   players: Map<number, RoomPlayerState>;
   sockets: Map<number, WebSocket>;
+  remoteUserIds: Set<number>;
+  lastTelemetryAt: Map<number, number>;
   feedThrottles: Map<number, PlayerFeedThrottle>;
   feed: RaceFeedItem[];
   lastLeaderUserId: number | null;
@@ -210,14 +223,140 @@ const PRIVILEGED_RECHECK_TYPES = new Set([
   'room:rematch',
 ]);
 
+type RemoteRoomCmd =
+  | {
+      kind: 'join';
+      originInstanceId: string;
+      userId: number;
+      username: string;
+      avatar: string | null;
+      isFounder: boolean;
+      carSpec: CarSpecId;
+      customization: CarCustomization;
+      upgrades: CarUpgrades;
+      isQuickMatch: boolean;
+    }
+  | {
+      kind: 'msg';
+      originInstanceId: string;
+      userId: number;
+      username: string;
+      avatar: string | null;
+      isFounder: boolean;
+      msg: Record<string, unknown>;
+    }
+  | {
+      kind: 'disconnect';
+      originInstanceId: string;
+      userId: number;
+      username: string;
+      reason: 'close' | 'leave';
+    };
+
+type RemoteRoomEvt =
+  | {
+      kind: 'broadcast';
+      payload: unknown;
+      exceptUserId?: number;
+      droppable?: boolean;
+    }
+  | {
+      kind: 'direct';
+      targetUserId: number;
+      payload: unknown;
+      droppable?: boolean;
+    }
+  | {
+      kind: 'direct_map';
+      byUser: Record<string, unknown>;
+      droppable?: boolean;
+    }
+  | {
+      kind: 'kick_remote';
+      targetUserId: number;
+      payload?: unknown;
+    }
+  | {
+      kind: 'room_closed';
+    };
+
 const rooms = new Map<string, Room>();
 const socketToMeta = new Map<WebSocket, SocketMeta>();
 const ipConnectionCounts = new Map<string, number>();
 const ipAuthFailures = new Map<string, AuthFailureWindow>();
 const verifiedMultiplayerRuns = new Map<string, VerifiedMultiplayerRunRecord>();
 const verifiedRunKeysByUser = new Map<number, string[]>();
+const ownedRoomCmdChannels = new Set<string>();
+const remoteRoomEvtSubs = new Map<string, Map<number, WebSocket>>();
+let roomBus: RoomBus | null = null;
 let activeWss: WebSocketServer | null = null;
 let activeHeartbeat: ReturnType<typeof setInterval> | null = null;
+
+function getRoomBus(): RoomBus {
+  if (!roomBus) {
+    roomBus = createRoomBus();
+  }
+  return roomBus;
+}
+
+function cmdChannel(code: string): string {
+  return `redline:room:${code}:cmd`;
+}
+
+function evtChannel(code: string): string {
+  return `redline:room:${code}:evt`;
+}
+
+function activeTargetCount(room: Room): number {
+  return room.sockets.size + room.remoteUserIds.size;
+}
+
+function getRoomDirectoryExpiresAt(room: Room, now = Date.now()): number {
+  if (room.status === 'LOBBY') {
+    return now + LOBBY_IDLE_TTL_MS + 60_000;
+  }
+  if (room.status === 'FINISHED') {
+    return now + FINISHED_IDLE_TTL_MS + 60_000;
+  }
+  return now + 10 * 60 * 1000;
+}
+
+function syncRoomDirectory(room: Room): void {
+  const now = Date.now();
+  void upsertRoomDirectory({
+    code: room.code,
+    instanceId: INSTANCE_ID,
+    status: room.status,
+    gameMode: room.gameMode,
+    isPublic: room.isPublic,
+    playerCount: room.players.size,
+    maxPlayers: MAX_PLAYERS_PER_ROOM,
+    updatedAt: now,
+    expiresAt: getRoomDirectoryExpiresAt(room, now),
+  }).catch((err) => {
+    console.error('Failed to sync room directory:', err);
+  });
+}
+
+function removeRoomDirectory(code: string): void {
+  if (ownedRoomCmdChannels.has(code)) {
+    ownedRoomCmdChannels.delete(code);
+    void getRoomBus()
+      .unsubscribe(cmdChannel(code))
+      .catch(() => {});
+  }
+  void deleteRoomDirectory(code).catch((err) => {
+    console.error('Failed to remove room directory entry:', err);
+  });
+}
+
+function publishRoomEvent(code: string, evt: RemoteRoomEvt): void {
+  const bus = getRoomBus();
+  if (!bus.isDistributed) return;
+  void bus.publish(evtChannel(code), JSON.stringify(evt)).catch((err) => {
+    console.error('Failed to publish room event:', err);
+  });
+}
 
 function resolveGameMode(raw: unknown): SoloGameMode {
   return typeof raw === 'string' && VALID_GAME_MODES.has(raw as SoloGameMode)
@@ -349,7 +488,7 @@ function recordVerifiedMultiplayerRun(room: Room, player: RoomPlayerState): void
     if (evictKey) verifiedMultiplayerRuns.delete(evictKey);
   }
 
-  verifiedMultiplayerRuns.set(key, {
+  const record: VerifiedMultiplayerRunRecord = {
     matchId: room.matchId,
     roomCode: room.code,
     userId: player.userId,
@@ -363,7 +502,8 @@ function recordVerifiedMultiplayerRun(room: Room, player: RoomPlayerState): void
     takedowns: Math.max(0, Math.round(player.takedowns)),
     raceStartedAt,
     expiresAt: now + VERIFIED_MP_RUN_TTL_MS,
-  });
+  };
+  verifiedMultiplayerRuns.set(key, record);
 
   userKeys.push(key);
   verifiedRunKeysByUser.set(player.userId, userKeys);
@@ -371,9 +511,13 @@ function recordVerifiedMultiplayerRun(room: Room, player: RoomPlayerState): void
   if (verifiedMultiplayerRuns.size > MAX_VERIFIED_MP_RUNS) {
     pruneVerifiedMultiplayerRuns(now);
   }
+
+  void upsertVerifiedMultiplayerRun(record).catch((err) => {
+    console.error('Failed to persist verified multiplayer run:', err);
+  });
 }
 
-export function verifyMultiplayerRun(params: {
+export async function verifyMultiplayerRun(params: {
   userId: number;
   roomCode: string | undefined;
   matchId?: string | undefined;
@@ -386,7 +530,7 @@ export function verifyMultiplayerRun(params: {
   peakSpeedKmh: number;
   nearMisses: number;
   takedowns: number;
-}): { ok: true } | { ok: false; error: string } {
+}): Promise<{ ok: true } | { ok: false; error: string }> {
   const cleanRoom = typeof params.roomCode === 'string' ? params.roomCode.trim().toUpperCase() : '';
   const cleanMatchId = typeof params.matchId === 'string' ? params.matchId.trim() : '';
   if (!cleanRoom || !cleanMatchId) {
@@ -395,9 +539,32 @@ export function verifyMultiplayerRun(params: {
 
   const now = Date.now();
   const key = `${cleanMatchId}:${params.userId}`;
-  const matched = verifiedMultiplayerRuns.get(key);
+  let matched = verifiedMultiplayerRuns.get(key);
+  if (matched && matched.expiresAt <= now) {
+    deleteVerifiedRunKey(key);
+    matched = undefined;
+  }
+
+  if (!matched) {
+    const persisted = await getVerifiedMultiplayerRun(cleanMatchId, params.userId);
+    if (persisted && persisted.expiresAt > now && VALID_CAR_IDS.has(persisted.carSpec)) {
+      matched = {
+        ...persisted,
+        carSpec: persisted.carSpec as CarSpecId,
+      };
+      verifiedMultiplayerRuns.set(key, matched);
+      const userKeys = verifiedRunKeysByUser.get(params.userId) ?? [];
+      if (!userKeys.includes(key)) {
+        userKeys.push(key);
+        verifiedRunKeysByUser.set(params.userId, userKeys);
+      }
+      if (verifiedMultiplayerRuns.size > MAX_VERIFIED_MP_RUNS) {
+        pruneVerifiedMultiplayerRuns(now);
+      }
+    }
+  }
+
   if (!matched || matched.expiresAt <= now) {
-    if (matched) deleteVerifiedRunKey(key);
     return { ok: false, error: 'No verified multiplayer race finish found for this match.' };
   }
 
@@ -490,36 +657,76 @@ function sendJson(ws: WebSocket, payload: unknown, droppable = false): void {
   }
 }
 
+function deliverToRoomUser(
+  room: Room,
+  userId: number,
+  payload: unknown,
+  droppable = false
+): void {
+  const sock = room.sockets.get(userId);
+  if (sock) {
+    sendJson(sock, payload, droppable);
+    return;
+  }
+  if (room.remoteUserIds.has(userId) && getRoomBus().isDistributed) {
+    publishRoomEvent(room.code, {
+      kind: 'direct',
+      targetUserId: userId,
+      payload,
+      droppable,
+    });
+  }
+}
+
 function broadcastRoom(
   room: Room,
   payload: unknown,
   exceptUserId?: number,
   droppable = false
 ): void {
-  if (room.sockets.size === 0) return;
-  const serialized = JSON.stringify(payload);
-  for (const [uid, sock] of room.sockets.entries()) {
-    if (exceptUserId !== undefined && uid === exceptUserId) continue;
-    if (sock.readyState !== WebSocket.OPEN) continue;
-    if (sock.bufferedAmount > MAX_WS_HARD_BUFFERED_BYTES) {
-      closeSocketSafely(sock, 1008, 'Client too slow');
-      continue;
+  if (room.sockets.size > 0) {
+    const serialized = JSON.stringify(payload);
+    for (const [uid, sock] of room.sockets.entries()) {
+      if (exceptUserId !== undefined && uid === exceptUserId) continue;
+      if (sock.readyState !== WebSocket.OPEN) continue;
+      if (sock.bufferedAmount > MAX_WS_HARD_BUFFERED_BYTES) {
+        closeSocketSafely(sock, 1008, 'Client too slow');
+        continue;
+      }
+      if (droppable && sock.bufferedAmount > MAX_WS_BUFFERED_BYTES) {
+        continue;
+      }
+      try {
+        sock.send(serialized);
+      } catch {
+        // ignore send failure on closing socket
+      }
     }
-    if (droppable && sock.bufferedAmount > MAX_WS_BUFFERED_BYTES) {
-      continue;
-    }
-    try {
-      sock.send(serialized);
-    } catch {
-      // ignore send failure on closing socket
-    }
+  }
+  if (room.remoteUserIds.size > 0 && getRoomBus().isDistributed) {
+    publishRoomEvent(room.code, {
+      kind: 'broadcast',
+      payload,
+      exceptUserId,
+      droppable,
+    });
   }
 }
 
 function broadcastRoomUpdate(room: Room): void {
-  if (room.sockets.size === 0) return;
   for (const [uid, sock] of room.sockets.entries()) {
     sendJson(sock, { type: 'room:update', room: serializeRoom(room, uid) });
+  }
+  if (room.remoteUserIds.size > 0 && getRoomBus().isDistributed) {
+    const byUser: Record<string, unknown> = {};
+    for (const uid of room.remoteUserIds) {
+      byUser[String(uid)] = { type: 'room:update', room: serializeRoom(room, uid) };
+    }
+    publishRoomEvent(room.code, {
+      kind: 'direct_map',
+      byUser,
+      droppable: false,
+    });
   }
 }
 
@@ -585,7 +792,7 @@ function startTelemetryTimer(room: Room): void {
       stopTelemetryTimer(room);
       return;
     }
-    if (!room.telemetryDirty || room.sockets.size < 2) {
+    if (!room.telemetryDirty || activeTargetCount(room) < 2) {
       return;
     }
     room.telemetryDirty = false;
@@ -617,6 +824,17 @@ function cleanupRoomTimers(room: Room): void {
   stopTelemetryTimer(room);
 }
 
+function evictLocalSocketFromRoom(room: Room, userId: number, reason: string): void {
+  const prevWs = room.sockets.get(userId);
+  if (!prevWs) return;
+  room.sockets.delete(userId);
+  const prevMeta = socketToMeta.get(prevWs);
+  if (prevMeta && prevMeta.roomCode === room.code) {
+    prevMeta.roomCode = null;
+  }
+  closeSocketSafely(prevWs, 4002, reason);
+}
+
 function detachAndCloseReplacedRoomSocket(room: Room, userId: number, nextWs: WebSocket): void {
   const prevWs = room.sockets.get(userId);
   if (!prevWs || prevWs === nextWs) return;
@@ -639,7 +857,7 @@ function sweepStaleRooms(now = Date.now()): void {
 
   for (const [code, room] of rooms.entries()) {
     const emptyExpired =
-      room.sockets.size === 0 &&
+      activeTargetCount(room) === 0 &&
       room.emptySince !== null &&
       now - room.emptySince >= EMPTY_ROOM_GRACE_MS;
     const lobbyExpired =
@@ -648,8 +866,12 @@ function sweepStaleRooms(now = Date.now()): void {
       room.status === 'FINISHED' && now - room.lastActivityAt >= FINISHED_IDLE_TTL_MS;
 
     if (emptyExpired || lobbyExpired || finishedExpired) {
+      if (room.remoteUserIds.size > 0 && getRoomBus().isDistributed) {
+        publishRoomEvent(code, { kind: 'room_closed' });
+      }
       cleanupRoomTimers(room);
       rooms.delete(code);
+      removeRoomDirectory(code);
       for (const sock of room.sockets.values()) {
         const meta = socketToMeta.get(sock);
         if (meta && meta.roomCode === code) {
@@ -794,6 +1016,7 @@ function startRoomCountdown(room: Room): { ok: true } | { ok: false; error: stri
 
   pushFeedItem(room, `Race launching (${room.gameMode.toUpperCase()})`, 'amber', false);
   broadcastRoomUpdate(room);
+  syncRoomDirectory(room);
 
   room.countdownTimer = setInterval(() => {
     room.countdownValue -= 1;
@@ -810,6 +1033,7 @@ function startRoomCountdown(room: Room): { ok: true } | { ok: false; error: stri
         room.countdownValue = 0;
         pushFeedItem(room, 'Not enough drivers to launch race.', 'crimson', false);
         broadcastRoomUpdate(room);
+        syncRoomDirectory(room);
         return;
       }
 
@@ -819,21 +1043,33 @@ function startRoomCountdown(room: Room): { ok: true } | { ok: false; error: stri
       room.startedPlayerCount = room.players.size;
       const matchId = room.matchId ?? generateMatchId();
       room.matchId = matchId;
+      syncRoomDirectory(room);
 
-      // Issue a per-player signed runToken bound to this exact matchId.
-      for (const [uid, sock] of room.sockets.entries()) {
-        const player = room.players.get(uid);
-        const issued = player
-          ? signRunToken({
-              userId: uid,
-              carSpec: player.carSpec,
-              gameMode: room.gameMode,
-              isMultiplayer: true,
-              roomCode: room.code,
-              matchId,
-            })
-          : undefined;
-        sendJson(sock, buildRaceStartPayload(serializeRoom(room, uid), matchId, issued));
+      const remotePayloads: Record<string, unknown> = {};
+      for (const player of room.players.values()) {
+        const issued = signRunToken({
+          userId: player.userId,
+          carSpec: player.carSpec,
+          gameMode: room.gameMode,
+          upgrades: player.upgrades,
+          isMultiplayer: true,
+          roomCode: room.code,
+          matchId,
+        });
+        const payload = buildRaceStartPayload(serializeRoom(room, player.userId), matchId, issued);
+        const sock = room.sockets.get(player.userId);
+        if (sock) {
+          sendJson(sock, payload);
+        } else if (room.remoteUserIds.has(player.userId)) {
+          remotePayloads[String(player.userId)] = payload;
+        }
+      }
+      if (Object.keys(remotePayloads).length > 0 && getRoomBus().isDistributed) {
+        publishRoomEvent(room.code, {
+          kind: 'direct_map',
+          byUser: remotePayloads,
+          droppable: false,
+        });
       }
 
       startTelemetryTimer(room);
@@ -847,6 +1083,21 @@ function startRoomCountdown(room: Room): { ok: true } | { ok: false; error: stri
           type: 'room:countdown',
           countdownValue: room.countdownValue,
           room: serializeRoom(room, uid),
+        });
+      }
+      if (room.remoteUserIds.size > 0 && getRoomBus().isDistributed) {
+        const byUser: Record<string, unknown> = {};
+        for (const uid of room.remoteUserIds) {
+          byUser[String(uid)] = {
+            type: 'room:countdown',
+            countdownValue: room.countdownValue,
+            room: serializeRoom(room, uid),
+          };
+        }
+        publishRoomEvent(room.code, {
+          kind: 'direct_map',
+          byUser,
+          droppable: false,
         });
       }
     }
@@ -867,6 +1118,152 @@ function scheduleQuickMatchAutoStart(room: Room): void {
   }, 5000);
 }
 
+function unsubscribeRemoteRoomIfEmpty(code: string): void {
+  const subs = remoteRoomEvtSubs.get(code);
+  if (!subs || subs.size === 0) {
+    remoteRoomEvtSubs.delete(code);
+    void getRoomBus()
+      .unsubscribe(evtChannel(code))
+      .catch(() => {});
+  }
+}
+
+function detachRemoteSocketMembership(
+  ws: WebSocket,
+  meta: SocketMeta,
+  reason: 'close' | 'leave'
+): void {
+  const code = meta.roomCode;
+  if (!code) return;
+  meta.roomCode = null;
+  const subs = remoteRoomEvtSubs.get(code);
+  if (subs?.get(meta.userId) === ws) {
+    subs.delete(meta.userId);
+    unsubscribeRemoteRoomIfEmpty(code);
+  }
+  const bus = getRoomBus();
+  if (bus.isDistributed) {
+    const cmd: RemoteRoomCmd = {
+      kind: 'disconnect',
+      originInstanceId: INSTANCE_ID,
+      userId: meta.userId,
+      username: meta.username,
+      reason,
+    };
+    void bus.publish(cmdChannel(code), JSON.stringify(cmd)).catch(() => {});
+  }
+}
+
+function handleOwnedPlayerDisconnect(room: Room, userId: number, username: string): void {
+  room.lastActivityAt = Date.now();
+
+  if (room.status === 'RACING') {
+    const player = room.players.get(userId);
+    if (player) {
+      if (!player.finished && room.startedPlayerCount >= MIN_PLAYERS_TO_START) {
+        recordMpDisconnect();
+        logWarn('mp_racer_disconnected', {
+          roomCode: room.code,
+          matchId: room.matchId,
+          userId,
+        });
+      }
+      player.connected = false;
+    }
+    if (room.lastLeaderUserId === userId) {
+      room.lastLeaderUserId = null;
+    }
+    if (activeTargetCount(room) === 0) {
+      room.emptySince = Date.now();
+    }
+    checkAllFinished(room);
+    syncRoomDirectory(room);
+    return;
+  }
+
+  room.players.delete(userId);
+  room.feedThrottles.delete(userId);
+  room.lastTelemetryAt.delete(userId);
+  if (room.lastLeaderUserId === userId) {
+    room.lastLeaderUserId = null;
+  }
+
+  if (room.players.size === 0) {
+    if (room.remoteUserIds.size > 0 && getRoomBus().isDistributed) {
+      publishRoomEvent(room.code, { kind: 'room_closed' });
+    }
+    cleanupRoomTimers(room);
+    rooms.delete(room.code);
+    removeRoomDirectory(room.code);
+    return;
+  }
+
+  if (activeTargetCount(room) === 0) {
+    room.emptySince = Date.now();
+  }
+
+  if (room.players.size < MIN_PLAYERS_TO_START && room.quickMatchTimer) {
+    clearTimeout(room.quickMatchTimer);
+    room.quickMatchTimer = null;
+  }
+
+  if (room.hostUserId === userId) {
+    const nextPlayer = room.players.values().next().value;
+    if (nextPlayer) {
+      room.hostUserId = nextPlayer.userId;
+    }
+  }
+
+  pushFeedItem(room, `@${username} left the room`, 'slate', false);
+  broadcastRoomUpdate(room);
+  syncRoomDirectory(room);
+}
+
+function handleOwnedPlayerLeave(room: Room, userId: number, username: string): void {
+  room.players.delete(userId);
+  room.feedThrottles.delete(userId);
+  room.lastTelemetryAt.delete(userId);
+  if (room.lastLeaderUserId === userId) {
+    room.lastLeaderUserId = null;
+  }
+  room.lastActivityAt = Date.now();
+
+  if (room.players.size === 0) {
+    if (room.remoteUserIds.size > 0 && getRoomBus().isDistributed) {
+      publishRoomEvent(room.code, { kind: 'room_closed' });
+    }
+    cleanupRoomTimers(room);
+    rooms.delete(room.code);
+    removeRoomDirectory(room.code);
+    return;
+  }
+
+  if (activeTargetCount(room) === 0) {
+    room.emptySince = Date.now();
+  }
+
+  if (room.players.size < MIN_PLAYERS_TO_START && room.quickMatchTimer) {
+    clearTimeout(room.quickMatchTimer);
+    room.quickMatchTimer = null;
+  }
+
+  if (room.hostUserId === userId) {
+    const nextPlayer = room.players.values().next().value;
+    if (nextPlayer) {
+      room.hostUserId = nextPlayer.userId;
+    }
+  }
+
+  pushFeedItem(room, `@${username} left the room`, 'slate', false);
+
+  if (room.status === 'RACING') {
+    checkAllFinished(room);
+  }
+
+  broadcastRoomUpdate(room);
+  syncRoomDirectory(room);
+}
+
 function detachUserFromOtherRooms(userId: number, exceptCode: string | null): void {
   for (const [sock, meta] of Array.from(socketToMeta.entries())) {
     if (meta.userId !== userId) continue;
@@ -881,59 +1278,20 @@ function detachSocketFromRoom(ws: WebSocket): void {
   if (!meta || !meta.roomCode) return;
 
   const room = rooms.get(meta.roomCode);
-  meta.roomCode = null;
-  if (!room) return;
+  if (!room) {
+    if (remoteRoomEvtSubs.get(meta.roomCode)?.has(meta.userId)) {
+      detachRemoteSocketMembership(ws, meta, 'close');
+    } else {
+      meta.roomCode = null;
+    }
+    return;
+  }
 
+  meta.roomCode = null;
   if (room.sockets.get(meta.userId) === ws) {
     room.sockets.delete(meta.userId);
   }
-  room.lastActivityAt = Date.now();
-
-  if (room.status === 'RACING') {
-    const player = room.players.get(meta.userId);
-    if (player) {
-      player.connected = false;
-    }
-    if (room.lastLeaderUserId === meta.userId) {
-      room.lastLeaderUserId = null;
-    }
-    if (room.sockets.size === 0) {
-      room.emptySince = Date.now();
-    }
-    checkAllFinished(room);
-    return;
-  }
-
-  room.players.delete(meta.userId);
-  room.feedThrottles.delete(meta.userId);
-  if (room.lastLeaderUserId === meta.userId) {
-    room.lastLeaderUserId = null;
-  }
-
-  if (room.players.size === 0) {
-    cleanupRoomTimers(room);
-    rooms.delete(room.code);
-    return;
-  }
-
-  if (room.sockets.size === 0) {
-    room.emptySince = Date.now();
-  }
-
-  if (room.players.size < MIN_PLAYERS_TO_START && room.quickMatchTimer) {
-    clearTimeout(room.quickMatchTimer);
-    room.quickMatchTimer = null;
-  }
-
-  if (room.hostUserId === meta.userId) {
-    const nextPlayer = room.players.values().next().value;
-    if (nextPlayer) {
-      room.hostUserId = nextPlayer.userId;
-    }
-  }
-
-  pushFeedItem(room, `@${meta.username} left the room`, 'slate', false);
-  broadcastRoomUpdate(room);
+  handleOwnedPlayerDisconnect(room, meta.userId, meta.username);
 }
 
 function leaveCurrentRoom(ws: WebSocket): void {
@@ -941,48 +1299,20 @@ function leaveCurrentRoom(ws: WebSocket): void {
   if (!meta || !meta.roomCode) return;
 
   const room = rooms.get(meta.roomCode);
-  meta.roomCode = null;
-  if (!room) return;
-
-  if (room.sockets.get(meta.userId) === ws) {
-    room.sockets.delete(meta.userId);
-  }
-  room.players.delete(meta.userId);
-  room.feedThrottles.delete(meta.userId);
-  if (room.lastLeaderUserId === meta.userId) {
-    room.lastLeaderUserId = null;
-  }
-  room.lastActivityAt = Date.now();
-
-  if (room.players.size === 0) {
-    cleanupRoomTimers(room);
-    rooms.delete(room.code);
+  if (!room) {
+    if (remoteRoomEvtSubs.get(meta.roomCode)?.has(meta.userId)) {
+      detachRemoteSocketMembership(ws, meta, 'leave');
+    } else {
+      meta.roomCode = null;
+    }
     return;
   }
 
-  if (room.sockets.size === 0) {
-    room.emptySince = Date.now();
+  meta.roomCode = null;
+  if (room.sockets.get(meta.userId) === ws) {
+    room.sockets.delete(meta.userId);
   }
-
-  if (room.players.size < MIN_PLAYERS_TO_START && room.quickMatchTimer) {
-    clearTimeout(room.quickMatchTimer);
-    room.quickMatchTimer = null;
-  }
-
-  if (room.hostUserId === meta.userId) {
-    const nextPlayer = room.players.values().next().value;
-    if (nextPlayer) {
-      room.hostUserId = nextPlayer.userId;
-    }
-  }
-
-  pushFeedItem(room, `@${meta.username} left the room`, 'slate', false);
-
-  if (room.status === 'RACING') {
-    checkAllFinished(room);
-  }
-
-  broadcastRoomUpdate(room);
+  handleOwnedPlayerLeave(room, meta.userId, meta.username);
 }
 
 function finishRace(room: Room): void {
@@ -1022,6 +1352,7 @@ function finishRace(room: Room): void {
     }));
 
   if (standings.length >= MIN_PLAYERS_TO_START && isMultiPlayerMatch) {
+    recordMpMatchCompleted();
     pushFeedItem(room, `@${standings[0].username} wins P1!`, 'amber', false);
     void recordMultiplayerMatch({
       roomCode: room.code,
@@ -1041,6 +1372,22 @@ function finishRace(room: Room): void {
       standings,
     });
   }
+  if (room.remoteUserIds.size > 0 && getRoomBus().isDistributed) {
+    const byUser: Record<string, unknown> = {};
+    for (const uid of room.remoteUserIds) {
+      byUser[String(uid)] = {
+        type: 'room:finished',
+        room: serializeRoom(room, uid),
+        standings,
+      };
+    }
+    publishRoomEvent(room.code, {
+      kind: 'direct_map',
+      byUser,
+      droppable: false,
+    });
+  }
+  syncRoomDirectory(room);
 }
 
 function checkAllFinished(room: Room): void {
@@ -1063,6 +1410,31 @@ export function roomExists(code: string): {
     exists: true,
     status: room.status,
     playerCount: room.players.size,
+  };
+}
+
+export async function roomExistsShared(code: string): Promise<{
+  exists: boolean;
+  status?: RoomStatus;
+  playerCount?: number;
+}> {
+  const local = roomExists(code);
+  if (local.exists) return local;
+
+  const normalized = code.trim().toUpperCase();
+  const dir = await getRoomDirectory(normalized);
+  if (!dir) return { exists: false };
+  const status: RoomStatus =
+    dir.status === 'LOBBY' ||
+    dir.status === 'COUNTDOWN' ||
+    dir.status === 'RACING' ||
+    dir.status === 'FINISHED'
+      ? dir.status
+      : 'LOBBY';
+  return {
+    exists: true,
+    status,
+    playerCount: dir.playerCount,
   };
 }
 
@@ -1123,14 +1495,24 @@ export function closeMultiplayerWebSocket(): void {
     activeHeartbeat = null;
   }
   for (const room of rooms.values()) {
+    if (room.remoteUserIds.size > 0 && roomBus?.isDistributed) {
+      publishRoomEvent(room.code, { kind: 'room_closed' });
+    }
     cleanupRoomTimers(room);
   }
   rooms.clear();
+  ownedRoomCmdChannels.clear();
+  remoteRoomEvtSubs.clear();
   socketToMeta.clear();
   ipConnectionCounts.clear();
   ipAuthFailures.clear();
   verifiedMultiplayerRuns.clear();
   verifiedRunKeysByUser.clear();
+  if (roomBus) {
+    void roomBus.close().catch(() => {});
+    roomBus = null;
+  }
+  void deleteInstanceRooms(INSTANCE_ID).catch(() => {});
   if (activeWss) {
     for (const client of activeWss.clients) {
       try {
@@ -1146,6 +1528,559 @@ export function closeMultiplayerWebSocket(): void {
     }
     activeWss = null;
   }
+}
+
+async function handleRoomAction(
+  room: Room,
+  actor: {
+    userId: number;
+    username: string;
+    avatar: string | null;
+    isFounder: boolean;
+  },
+  type: string,
+  msg: Record<string, unknown>,
+  now: number,
+  sendError: (message: string) => void
+): Promise<void> {
+  if (type === 'room:mode') {
+    if (room.hostUserId !== actor.userId || room.status !== 'LOBBY') return;
+    const nextMode = resolveGameMode(msg.gameMode);
+    if (nextMode !== room.gameMode) {
+      room.gameMode = nextMode;
+      room.lastActivityAt = Date.now();
+      for (const p of room.players.values()) {
+        const nextArmor = computeRoomArmor(p.carSpec, p.upgrades, nextMode);
+        p.maxArmor = nextArmor;
+        p.armor = nextArmor;
+      }
+      pushFeedItem(room, `Mode switched to ${nextMode.toUpperCase()}`, 'amber', false);
+      broadcastRoomUpdate(room);
+      syncRoomDirectory(room);
+    }
+    return;
+  }
+
+  if (type === 'room:car') {
+    const player = room.players.get(actor.userId);
+    if (!player || room.status !== 'LOBBY') return;
+    try {
+      const loadout = await resolveAuthoritativeLoadout(
+        actor.userId,
+        msg.carSpec,
+        msg.customization
+      );
+      if (!loadout.ok) {
+        sendError(loadout.error);
+        return;
+      }
+      player.isFounder = loadout.isFounder;
+      player.carSpec = loadout.carSpec;
+      player.customization = loadout.customization;
+      player.upgrades = loadout.upgrades;
+      const maxArmor = computeRoomArmor(player.carSpec, player.upgrades, room.gameMode);
+      player.maxArmor = maxArmor;
+      player.armor = maxArmor;
+      room.lastActivityAt = Date.now();
+      broadcastRoomUpdate(room);
+    } catch (err) {
+      console.error('Room car update error:', err);
+      sendError('Unable to update vehicle right now.');
+    }
+    return;
+  }
+
+  if (type === 'room:ready') {
+    const player = room.players.get(actor.userId);
+    if (player && room.status === 'LOBBY') {
+      player.ready = typeof msg.ready === 'boolean' ? msg.ready : !player.ready;
+      room.lastActivityAt = Date.now();
+      broadcastRoomUpdate(room);
+    }
+    return;
+  }
+
+  if (type === 'room:start') {
+    if (room.hostUserId !== actor.userId) {
+      sendError('Only the host can start the race.');
+      return;
+    }
+    if (room.players.size < MIN_PLAYERS_TO_START) {
+      sendError('At least 2 drivers are required to start a multiplayer race.');
+      return;
+    }
+    if (!room.isPublic) {
+      const unready = Array.from(room.players.values()).filter(
+        (p) => p.connected && p.userId !== room.hostUserId && !p.ready
+      );
+      if (unready.length > 0) {
+        sendError('All connected drivers must mark Ready before starting.');
+        return;
+      }
+    }
+    const started = startRoomCountdown(room);
+    if (started.ok === false) {
+      sendError(started.error);
+    }
+    return;
+  }
+
+  if (type === 'room:rematch') {
+    if (room.hostUserId !== actor.userId || room.status !== 'FINISHED') return;
+    cleanupRoomTimers(room);
+    room.status = 'LOBBY';
+    room.raceStartedAt = null;
+    room.matchId = null;
+    room.startedPlayerCount = 0;
+    room.lastLeaderUserId = null;
+    room.feedThrottles.clear();
+    room.lastActivityAt = Date.now();
+    for (const p of room.players.values()) {
+      p.ready = p.userId === room.hostUserId || room.isPublic;
+      p.finished = false;
+      p.wrecked = false;
+    }
+    pushFeedItem(room, 'Returned to lobby for rematch', 'slate', false);
+    broadcastRoomUpdate(room);
+    syncRoomDirectory(room);
+    if (room.isPublic) {
+      scheduleQuickMatchAutoStart(room);
+    }
+    return;
+  }
+
+  if (type === 'race:telemetry' && room.status === 'RACING') {
+    if (room.raceStartedAt === null) return;
+    const player = room.players.get(actor.userId);
+    if (!player || player.finished) return;
+
+    const isFinishing = msg.finished === true;
+    const lastTel = room.lastTelemetryAt.get(actor.userId) ?? 0;
+    if (!isFinishing && now - lastTel < MIN_TELEMETRY_INTERVAL_MS) {
+      return;
+    }
+    room.lastTelemetryAt.set(actor.userId, now);
+
+    const prevTakedowns = player.takedowns;
+    const prevSector = player.sector;
+
+    const num = (v: unknown, fallback: number, min: number, max: number) =>
+      typeof v === 'number' && Number.isFinite(v) ? Math.max(min, Math.min(max, v)) : fallback;
+
+    const nextXOffset = num(msg.xOffset, player.xOffset, -1.0, 1.0);
+    const nextArmor = Math.round(num(msg.armor, player.armor, 0, player.maxArmor));
+    const nextNitro = Boolean(msg.isNitroActive);
+
+    const candidateDistance = Math.max(
+      player.distanceKm,
+      num(msg.distanceKm, player.distanceKm, 0, 5000)
+    );
+    const candidateScore = Math.max(
+      player.score,
+      Math.floor(num(msg.score, player.score, 0, 50_000_000))
+    );
+    const candidateNearMiss = Math.max(
+      player.nearMissCount,
+      Math.round(num(msg.nearMissCount, player.nearMissCount, 0, 100_000))
+    );
+    const candidateTakedowns = Math.max(
+      player.takedowns,
+      Math.round(num(msg.takedowns, player.takedowns, 0, 100_000))
+    );
+    const candidatePeakSpeed = Math.max(
+      player.peakSpeedKmh,
+      Math.round(num(msg.peakSpeedKmh, player.peakSpeedKmh, 0, 2000))
+    );
+    const candidateSector = Math.max(
+      player.sector,
+      Math.round(num(msg.sector, player.sector, 1, 1000))
+    );
+    const maxLiveSpeed = computeTelemetryMaxSpeedKmh(
+      player.carSpec,
+      player.upgrades,
+      room.gameMode,
+      candidateSector
+    );
+    const candidateSpeed = num(msg.speedKmh, player.speedKmh, 0, maxLiveSpeed);
+
+    const elapsedMs = Math.max(100, now - room.raceStartedAt);
+    const metricsCheck = validateRunMetrics({
+      carSpec: player.carSpec,
+      upgrades: player.upgrades,
+      gameMode: room.gameMode,
+      isMultiplayer: true,
+      elapsedMs,
+      score: candidateScore,
+      distanceKm: candidateDistance,
+      sector: candidateSector,
+      peakSpeedKmh: candidatePeakSpeed,
+      nearMisses: candidateNearMiss,
+      takedowns: candidateTakedowns,
+      bossesDefeated: 0,
+    });
+
+    if (metricsCheck.ok) {
+      const authoritativeMaxScore = computeAuthoritativeMpMaxScore({
+        carSpec: player.carSpec,
+        upgrades: player.upgrades,
+        gameMode: room.gameMode,
+        elapsedMs,
+        distanceKm: candidateDistance,
+        sector: candidateSector,
+        nearMisses: candidateNearMiss,
+        takedowns: candidateTakedowns,
+      });
+      const authoritativeScore = Math.max(
+        player.score,
+        Math.min(candidateScore, authoritativeMaxScore)
+      );
+      if (candidateScore > authoritativeMaxScore + 500) {
+        logWarn('mp_score_clamped', {
+          roomCode: room.code,
+          matchId: room.matchId,
+          userId: actor.userId,
+          candidateScore,
+          authoritativeMaxScore,
+          distanceKm: candidateDistance,
+        });
+      }
+
+      player.xOffset = nextXOffset;
+      player.armor = nextArmor;
+      player.isNitroActive = nextNitro;
+      player.distanceKm = candidateDistance;
+      player.speedKmh = candidateSpeed;
+      player.score = authoritativeScore;
+      player.nearMissCount = candidateNearMiss;
+      player.takedowns = candidateTakedowns;
+      player.peakSpeedKmh = candidatePeakSpeed;
+      player.sector = candidateSector;
+    } else {
+      logWarn('mp_telemetry_rejected', {
+        roomCode: room.code,
+        matchId: room.matchId,
+        userId: actor.userId,
+        reason: metricsCheck.error,
+        isFinishing,
+      });
+      if (!isFinishing) {
+        return;
+      }
+    }
+
+    room.lastActivityAt = now;
+    room.telemetryDirty = true;
+
+    if (isFinishing) {
+      player.finished = true;
+      player.wrecked = Boolean(msg.wrecked);
+      if (room.startedPlayerCount >= MIN_PLAYERS_TO_START) {
+        recordVerifiedMultiplayerRun(room, player);
+      }
+    }
+
+    if (player.takedowns > prevTakedowns && canEmitPlayerFeed(room, player.userId, 'takedown', now)) {
+      pushFeedItem(room, `@${player.username} scored a Takedown!`, 'amber', true);
+    }
+    if (player.sector > prevSector && canEmitPlayerFeed(room, player.userId, 'sector', now)) {
+      pushFeedItem(room, `@${player.username} entered Sector ${player.sector}`, 'slate', true);
+    }
+    if (player.finished) {
+      pushFeedItem(
+        room,
+        player.wrecked
+          ? `@${player.username} wrecked out!`
+          : `@${player.username} finished (${Math.round(player.score).toLocaleString()})`,
+        player.wrecked ? 'crimson' : 'emerald',
+        true
+      );
+      broadcastRoom(room, {
+        type: 'room:telemetry',
+        players: serializeTelemetryPlayers(room),
+      });
+      room.telemetryDirty = false;
+    }
+
+    if (room.players.size >= MIN_PLAYERS_TO_START) {
+      let leader: RoomPlayerState | null = null;
+      for (const p of room.players.values()) {
+        if (!leader || p.score > leader.score) leader = p;
+      }
+      if (leader && leader.score > 250 && leader.userId !== room.lastLeaderUserId) {
+        if (
+          room.lastLeaderUserId !== null &&
+          canEmitPlayerFeed(room, leader.userId, 'general', now)
+        ) {
+          pushFeedItem(room, `@${leader.username} seized P1 lead!`, 'emerald', true);
+        }
+        room.lastLeaderUserId = leader.userId;
+      }
+    }
+
+    if (player.finished) {
+      checkAllFinished(room);
+      syncRoomDirectory(room);
+    }
+  }
+}
+
+function handleOwnedRemoteCommand(code: string, raw: string): void {
+  const room = rooms.get(code);
+  if (!room) return;
+  let cmd: RemoteRoomCmd;
+  try {
+    cmd = JSON.parse(raw) as RemoteRoomCmd;
+  } catch {
+    return;
+  }
+  if (!cmd || cmd.originInstanceId === INSTANCE_ID) return;
+
+  if (cmd.kind === 'join') {
+    const existing = room.players.get(cmd.userId);
+    if (room.status !== 'LOBBY' && !existing) {
+      publishRoomEvent(code, {
+        kind: 'kick_remote',
+        targetUserId: cmd.userId,
+        payload: { type: 'room:error', message: 'That race is already underway.' },
+      });
+      return;
+    }
+    if (!existing && room.players.size >= MAX_PLAYERS_PER_ROOM) {
+      publishRoomEvent(code, {
+        kind: 'kick_remote',
+        targetUserId: cmd.userId,
+        payload: { type: 'room:error', message: 'Room is full (4/4 players).' },
+      });
+      return;
+    }
+
+    evictLocalSocketFromRoom(room, cmd.userId, 'Replaced by a newer connection');
+    room.remoteUserIds.add(cmd.userId);
+
+    if (existing) {
+      existing.connected = true;
+      existing.username = cmd.username;
+      existing.avatar = cmd.avatar;
+      existing.isFounder = cmd.isFounder;
+      if (room.status === 'LOBBY') {
+        const maxArmor = computeRoomArmor(cmd.carSpec, cmd.upgrades, room.gameMode);
+        existing.carSpec = cmd.carSpec;
+        existing.customization = cmd.customization;
+        existing.upgrades = cmd.upgrades;
+        existing.maxArmor = maxArmor;
+        existing.armor = maxArmor;
+        if (cmd.isQuickMatch) {
+          existing.ready = true;
+        }
+      }
+    } else {
+      const laneOffsets = [-0.65, -0.22, 0.22, 0.65];
+      const slotIdx = room.players.size % laneOffsets.length;
+      const maxArmor = computeRoomArmor(cmd.carSpec, cmd.upgrades, room.gameMode);
+      room.players.set(cmd.userId, {
+        userId: cmd.userId,
+        username: cmd.username,
+        avatar: cmd.avatar,
+        isFounder: cmd.isFounder,
+        carSpec: cmd.carSpec,
+        customization: cmd.customization,
+        upgrades: cmd.upgrades,
+        ready: cmd.isQuickMatch,
+        connected: true,
+        xOffset: laneOffsets[slotIdx],
+        distanceKm: 0,
+        speedKmh: 0,
+        score: 0,
+        armor: maxArmor,
+        maxArmor,
+        isNitroActive: false,
+        nearMissCount: 0,
+        takedowns: 0,
+        peakSpeedKmh: 0,
+        sector: 1,
+        finished: false,
+        wrecked: false,
+      });
+      pushFeedItem(
+        room,
+        cmd.isQuickMatch ? `@${cmd.username} joined Quick Match` : `@${cmd.username} joined the grid`,
+        'emerald',
+        false
+      );
+    }
+
+    room.emptySince = null;
+    room.lastActivityAt = Date.now();
+    broadcastRoomUpdate(room);
+    syncRoomDirectory(room);
+    if (room.isPublic && room.status === 'LOBBY') {
+      scheduleQuickMatchAutoStart(room);
+    }
+    return;
+  }
+
+  if (cmd.kind === 'disconnect') {
+    room.remoteUserIds.delete(cmd.userId);
+    if (cmd.reason === 'leave') {
+      handleOwnedPlayerLeave(room, cmd.userId, cmd.username);
+    } else {
+      handleOwnedPlayerDisconnect(room, cmd.userId, cmd.username);
+    }
+    return;
+  }
+
+  if (cmd.kind === 'msg') {
+    const type = typeof cmd.msg.type === 'string' ? cmd.msg.type : '';
+    void handleRoomAction(
+      room,
+      {
+        userId: cmd.userId,
+        username: cmd.username,
+        avatar: cmd.avatar,
+        isFounder: cmd.isFounder,
+      },
+      type,
+      cmd.msg,
+      Date.now(),
+      (message) => {
+        deliverToRoomUser(room, cmd.userId, { type: 'room:error', message });
+      }
+    );
+  }
+}
+
+function ensureOwnedRoomCmdSubscription(room: Room): void {
+  const bus = getRoomBus();
+  if (!bus.isDistributed || ownedRoomCmdChannels.has(room.code)) return;
+  ownedRoomCmdChannels.add(room.code);
+  const code = room.code;
+  void bus
+    .subscribe(cmdChannel(code), (raw) => {
+      handleOwnedRemoteCommand(code, raw);
+    })
+    .catch((err) => {
+      console.error('Failed to subscribe owned room command channel:', err);
+    });
+}
+
+function handleRemoteRoomEvent(code: string, raw: string): void {
+  const subs = remoteRoomEvtSubs.get(code);
+  if (!subs || subs.size === 0) return;
+
+  let evt: RemoteRoomEvt;
+  try {
+    evt = JSON.parse(raw) as RemoteRoomEvt;
+  } catch {
+    return;
+  }
+
+  if (evt.kind === 'room_closed') {
+    for (const [uid, sock] of Array.from(subs.entries())) {
+      const m = socketToMeta.get(sock);
+      if (m && m.roomCode === code) {
+        m.roomCode = null;
+      }
+      sendJson(sock, { type: 'room:left' });
+      subs.delete(uid);
+    }
+    unsubscribeRemoteRoomIfEmpty(code);
+    return;
+  }
+
+  if (evt.kind === 'kick_remote') {
+    const sock = subs.get(evt.targetUserId);
+    if (sock) {
+      if (evt.payload) {
+        sendJson(sock, evt.payload);
+      }
+      subs.delete(evt.targetUserId);
+      const m = socketToMeta.get(sock);
+      if (m && m.roomCode === code) {
+        m.roomCode = null;
+      }
+      unsubscribeRemoteRoomIfEmpty(code);
+    }
+    return;
+  }
+
+  if (evt.kind === 'direct') {
+    const sock = subs.get(evt.targetUserId);
+    if (sock) {
+      sendJson(sock, evt.payload, Boolean(evt.droppable));
+    }
+    return;
+  }
+
+  if (evt.kind === 'direct_map') {
+    for (const [uid, sock] of subs.entries()) {
+      const payload = evt.byUser[String(uid)];
+      if (payload !== undefined) {
+        sendJson(sock, payload, Boolean(evt.droppable));
+      }
+    }
+    return;
+  }
+
+  if (evt.kind === 'broadcast') {
+    const droppable = Boolean(evt.droppable);
+    for (const [uid, sock] of subs.entries()) {
+      if (evt.exceptUserId !== undefined && uid === evt.exceptUserId) continue;
+      sendJson(sock, evt.payload, droppable);
+    }
+  }
+}
+
+async function joinRemoteRoomViaBus(
+  ws: WebSocket,
+  meta: SocketMeta,
+  code: string,
+  loadout: {
+    carSpec: CarSpecId;
+    customization: CarCustomization;
+    upgrades: CarUpgrades;
+    isFounder: boolean;
+  },
+  isQuickMatch: boolean
+): Promise<void> {
+  const bus = getRoomBus();
+  detachUserFromOtherRooms(meta.userId, code);
+
+  let subs = remoteRoomEvtSubs.get(code);
+  const needSubscribe = !subs;
+  if (!subs) {
+    subs = new Map();
+    remoteRoomEvtSubs.set(code, subs);
+  }
+  const prevRemoteSock = subs.get(meta.userId);
+  if (prevRemoteSock && prevRemoteSock !== ws) {
+    const prevMeta = socketToMeta.get(prevRemoteSock);
+    if (prevMeta && prevMeta.roomCode === code) {
+      prevMeta.roomCode = null;
+    }
+    closeSocketSafely(prevRemoteSock, 4002, 'Replaced by a newer connection');
+  }
+  subs.set(meta.userId, ws);
+
+  if (needSubscribe) {
+    await bus.subscribe(evtChannel(code), (raw) => {
+      handleRemoteRoomEvent(code, raw);
+    });
+  }
+
+  meta.roomCode = code;
+  const cmd: RemoteRoomCmd = {
+    kind: 'join',
+    originInstanceId: INSTANCE_ID,
+    userId: meta.userId,
+    username: meta.username,
+    avatar: meta.avatar,
+    isFounder: meta.isFounder,
+    carSpec: loadout.carSpec,
+    customization: loadout.customization,
+    upgrades: loadout.upgrades,
+    isQuickMatch,
+  };
+  await bus.publish(cmdChannel(code), JSON.stringify(cmd));
 }
 
 export function attachMultiplayerWebSocket(server: {
@@ -1580,14 +2515,24 @@ export function attachMultiplayerWebSocket(server: {
                 finished: false,
                 wrecked: false,
               });
+              openRoom.remoteUserIds.delete(meta.userId);
               openRoom.sockets.set(meta.userId, ws);
               openRoom.emptySince = null;
               openRoom.lastActivityAt = Date.now();
               meta.roomCode = openRoom.code;
               pushFeedItem(openRoom, `@${meta.username} joined Quick Match`, 'emerald', false);
               broadcastRoomUpdate(openRoom);
+              syncRoomDirectory(openRoom);
               scheduleQuickMatchAutoStart(openRoom);
               return;
+            }
+
+            if (getRoomBus().isDistributed) {
+              const remotePublic = await findOpenPublicRoomDirectory(gameMode, Date.now());
+              if (remotePublic && remotePublic.instanceId !== INSTANCE_ID) {
+                await joinRemoteRoomViaBus(ws, meta, remotePublic.code, loadout, true);
+                return;
+              }
             }
           }
 
@@ -1647,6 +2592,8 @@ export function attachMultiplayerWebSocket(server: {
             startedPlayerCount: 0,
             players: new Map([[meta.userId, player]]),
             sockets: new Map([[meta.userId, ws]]),
+            remoteUserIds: new Set(),
+            lastTelemetryAt: new Map(),
             feedThrottles: new Map(),
             feed: [
               {
@@ -1666,6 +2613,8 @@ export function attachMultiplayerWebSocket(server: {
 
           rooms.set(code, room);
           meta.roomCode = code;
+          ensureOwnedRoomCmdSubscription(room);
+          syncRoomDirectory(room);
           sendJson(ws, { type: 'room:update', room: serializeRoom(room, meta.userId) });
         } catch (err) {
           console.error('Room create error:', err);
@@ -1682,6 +2631,29 @@ export function attachMultiplayerWebSocket(server: {
         }
         const room = rooms.get(codeRaw);
         if (!room) {
+          if (getRoomBus().isDistributed) {
+            try {
+              const dir = await getRoomDirectory(codeRaw);
+              if (dir && dir.instanceId !== INSTANCE_ID) {
+                const loadout = await resolveAuthoritativeLoadout(
+                  meta.userId,
+                  msg.carSpec,
+                  msg.customization
+                );
+                if (!loadout.ok) {
+                  sendJson(ws, { type: 'room:error', message: loadout.error });
+                  return;
+                }
+                meta.isFounder = loadout.isFounder;
+                await joinRemoteRoomViaBus(ws, meta, codeRaw, loadout, false);
+                return;
+              }
+            } catch (err) {
+              console.error('Distributed room join error:', err);
+              sendJson(ws, { type: 'room:error', message: 'Unable to join room right now.' });
+              return;
+            }
+          }
           sendJson(ws, { type: 'room:error', message: `Room ${codeRaw} was not found.` });
           return;
         }
@@ -1780,19 +2752,20 @@ export function attachMultiplayerWebSocket(server: {
         }
 
         detachAndCloseReplacedRoomSocket(room, meta.userId, ws);
+        room.remoteUserIds.delete(meta.userId);
         room.sockets.set(meta.userId, ws);
         room.emptySince = null;
         room.lastActivityAt = Date.now();
         meta.roomCode = codeRaw;
         broadcastRoomUpdate(room);
+        syncRoomDirectory(room);
         if (room.isPublic && room.status === 'LOBBY') {
           scheduleQuickMatchAutoStart(room);
         }
         return;
       }
 
-      const room = meta.roomCode ? rooms.get(meta.roomCode) : undefined;
-      if (!room) {
+      if (!meta.roomCode) {
         sendJson(ws, { type: 'room:error', message: 'You are not in a room.' });
         return;
       }
@@ -1803,258 +2776,47 @@ export function attachMultiplayerWebSocket(server: {
         return;
       }
 
-      if (type === 'room:mode') {
-        if (room.hostUserId !== meta.userId || room.status !== 'LOBBY') return;
-        const nextMode = resolveGameMode(msg.gameMode);
-        if (nextMode !== room.gameMode) {
-          room.gameMode = nextMode;
-          room.lastActivityAt = Date.now();
-          for (const p of room.players.values()) {
-            const nextArmor = computeRoomArmor(p.carSpec, p.upgrades, nextMode);
-            p.maxArmor = nextArmor;
-            p.armor = nextArmor;
-          }
-          pushFeedItem(room, `Mode switched to ${nextMode.toUpperCase()}`, 'amber', false);
-          broadcastRoomUpdate(room);
-        }
-        return;
-      }
-
-      if (type === 'room:car') {
-        const player = room.players.get(meta.userId);
-        if (!player || room.status !== 'LOBBY') return;
-        try {
-          const loadout = await resolveAuthoritativeLoadout(
-            meta.userId,
-            msg.carSpec,
-            msg.customization
-          );
-          if (!loadout.ok) {
-            sendJson(ws, { type: 'room:error', message: loadout.error });
-            return;
-          }
-          meta.isFounder = loadout.isFounder;
-          player.isFounder = loadout.isFounder;
-          player.carSpec = loadout.carSpec;
-          player.customization = loadout.customization;
-          player.upgrades = loadout.upgrades;
-          const maxArmor = computeRoomArmor(player.carSpec, player.upgrades, room.gameMode);
-          player.maxArmor = maxArmor;
-          player.armor = maxArmor;
-          room.lastActivityAt = Date.now();
-          broadcastRoomUpdate(room);
-        } catch (err) {
-          console.error('Room car update error:', err);
-          sendJson(ws, { type: 'room:error', message: 'Unable to update vehicle right now.' });
-        }
-        return;
-      }
-
-      if (type === 'room:ready') {
-        const player = room.players.get(meta.userId);
-        if (player && room.status === 'LOBBY') {
-          player.ready = typeof msg.ready === 'boolean' ? msg.ready : !player.ready;
-          room.lastActivityAt = Date.now();
-          broadcastRoomUpdate(room);
-        }
-        return;
-      }
-
-      if (type === 'room:start') {
-        if (room.hostUserId !== meta.userId) {
-          sendJson(ws, { type: 'room:error', message: 'Only the host can start the race.' });
-          return;
-        }
-        if (room.players.size < MIN_PLAYERS_TO_START) {
-          sendJson(ws, {
-            type: 'room:error',
-            message: 'At least 2 drivers are required to start a multiplayer race.',
-          });
-          return;
-        }
-        if (!room.isPublic) {
-          const unready = Array.from(room.players.values()).filter(
-            (p) => p.connected && p.userId !== room.hostUserId && !p.ready
-          );
-          if (unready.length > 0) {
-            sendJson(ws, {
-              type: 'room:error',
-              message: 'All connected drivers must mark Ready before starting.',
-            });
-            return;
-          }
-        }
-        const started = startRoomCountdown(room);
-        if (started.ok === false) {
-          sendJson(ws, { type: 'room:error', message: started.error });
-        }
-        return;
-      }
-
-      if (type === 'room:rematch') {
-        if (room.hostUserId !== meta.userId || room.status !== 'FINISHED') return;
-        cleanupRoomTimers(room);
-        room.status = 'LOBBY';
-        room.raceStartedAt = null;
-        room.matchId = null;
-        room.startedPlayerCount = 0;
-        room.lastLeaderUserId = null;
-        room.feedThrottles.clear();
-        room.lastActivityAt = Date.now();
-        for (const p of room.players.values()) {
-          p.ready = p.userId === room.hostUserId || room.isPublic;
-          p.finished = false;
-          p.wrecked = false;
-        }
-        pushFeedItem(room, 'Returned to lobby for rematch', 'slate', false);
-        broadcastRoomUpdate(room);
-        if (room.isPublic) {
-          scheduleQuickMatchAutoStart(room);
-        }
-        return;
-      }
-
-      if (type === 'race:telemetry' && room.status === 'RACING') {
-        if (room.raceStartedAt === null) return;
-        const player = room.players.get(meta.userId);
-        if (!player || player.finished) return;
-
-        const isFinishing = msg.finished === true;
-        if (rate && !isFinishing && now - rate.lastTelemetryAt < MIN_TELEMETRY_INTERVAL_MS) {
-          return;
-        }
-        if (rate) {
-          rate.lastTelemetryAt = now;
-        }
-
-        const prevTakedowns = player.takedowns;
-        const prevSector = player.sector;
-
-        const num = (v: unknown, fallback: number, min: number, max: number) =>
-          typeof v === 'number' && Number.isFinite(v) ? Math.max(min, Math.min(max, v)) : fallback;
-
-        const nextXOffset = num(msg.xOffset, player.xOffset, -1.0, 1.0);
-        const nextArmor = Math.round(num(msg.armor, player.armor, 0, player.maxArmor));
-        const nextNitro = Boolean(msg.isNitroActive);
-
-        const candidateDistance = Math.max(
-          player.distanceKm,
-          num(msg.distanceKm, player.distanceKm, 0, 5000)
-        );
-        const candidateScore = Math.max(
-          player.score,
-          Math.floor(num(msg.score, player.score, 0, 50_000_000))
-        );
-        const candidateNearMiss = Math.max(
-          player.nearMissCount,
-          Math.round(num(msg.nearMissCount, player.nearMissCount, 0, 100_000))
-        );
-        const candidateTakedowns = Math.max(
-          player.takedowns,
-          Math.round(num(msg.takedowns, player.takedowns, 0, 100_000))
-        );
-        const candidatePeakSpeed = Math.max(
-          player.peakSpeedKmh,
-          Math.round(num(msg.peakSpeedKmh, player.peakSpeedKmh, 0, 2000))
-        );
-        const candidateSector = Math.max(
-          player.sector,
-          Math.round(num(msg.sector, player.sector, 1, 1000))
-        );
-        const maxLiveSpeed = computeTelemetryMaxSpeedKmh(
-          player.carSpec,
-          player.upgrades,
-          room.gameMode,
-          candidateSector
-        );
-        const candidateSpeed = num(msg.speedKmh, player.speedKmh, 0, maxLiveSpeed);
-
-        // Use real server elapsed time without a synthetic minimum floor.
-        const elapsedMs = Math.max(100, now - room.raceStartedAt);
-        const metricsCheck = validateRunMetrics({
-          carSpec: player.carSpec,
-          upgrades: player.upgrades,
-          gameMode: room.gameMode,
-          isMultiplayer: true,
-          elapsedMs,
-          score: candidateScore,
-          distanceKm: candidateDistance,
-          sector: candidateSector,
-          peakSpeedKmh: candidatePeakSpeed,
-          nearMisses: candidateNearMiss,
-          takedowns: candidateTakedowns,
-          bossesDefeated: 0,
-        });
-
-        // Validate before mutating any player state.
-        if (metricsCheck.ok) {
-          player.xOffset = nextXOffset;
-          player.armor = nextArmor;
-          player.isNitroActive = nextNitro;
-          player.distanceKm = candidateDistance;
-          player.speedKmh = candidateSpeed;
-          player.score = candidateScore;
-          player.nearMissCount = candidateNearMiss;
-          player.takedowns = candidateTakedowns;
-          player.peakSpeedKmh = candidatePeakSpeed;
-          player.sector = candidateSector;
-        } else if (!isFinishing) {
-          return;
-        }
-
-        room.lastActivityAt = now;
-        room.telemetryDirty = true;
-
-        if (isFinishing) {
-          player.finished = true;
-          player.wrecked = Boolean(msg.wrecked);
-          if (room.startedPlayerCount >= MIN_PLAYERS_TO_START) {
-            recordVerifiedMultiplayerRun(room, player);
-          }
-        }
-
-        if (player.takedowns > prevTakedowns && canEmitPlayerFeed(room, player.userId, 'takedown', now)) {
-          pushFeedItem(room, `@${player.username} scored a Takedown!`, 'amber', true);
-        }
-        if (player.sector > prevSector && canEmitPlayerFeed(room, player.userId, 'sector', now)) {
-          pushFeedItem(room, `@${player.username} entered Sector ${player.sector}`, 'slate', true);
-        }
-        if (player.finished) {
-          pushFeedItem(
-            room,
-            player.wrecked
-              ? `@${player.username} wrecked out!`
-              : `@${player.username} finished (${Math.round(player.score).toLocaleString()})`,
-            player.wrecked ? 'crimson' : 'emerald',
-            true
-          );
-          broadcastRoom(room, {
-            type: 'room:telemetry',
-            players: serializeTelemetryPlayers(room),
-          });
-          room.telemetryDirty = false;
-        }
-
-        if (room.players.size >= MIN_PLAYERS_TO_START) {
-          let leader: RoomPlayerState | null = null;
-          for (const p of room.players.values()) {
-            if (!leader || p.score > leader.score) leader = p;
-          }
-          if (leader && leader.score > 250 && leader.userId !== room.lastLeaderUserId) {
-            if (
-              room.lastLeaderUserId !== null &&
-              canEmitPlayerFeed(room, leader.userId, 'general', now)
-            ) {
-              pushFeedItem(room, `@${leader.username} seized P1 lead!`, 'emerald', true);
+      const room = rooms.get(meta.roomCode);
+      if (!room) {
+        if (getRoomBus().isDistributed && remoteRoomEvtSubs.get(meta.roomCode)?.has(meta.userId)) {
+          if (type === 'race:telemetry' && rate) {
+            const isFinishing = msg.finished === true;
+            if (!isFinishing && now - rate.lastTelemetryAt < MIN_TELEMETRY_INTERVAL_MS) {
+              return;
             }
-            room.lastLeaderUserId = leader.userId;
+            rate.lastTelemetryAt = now;
           }
+          const cmd: RemoteRoomCmd = {
+            kind: 'msg',
+            originInstanceId: INSTANCE_ID,
+            userId: meta.userId,
+            username: meta.username,
+            avatar: meta.avatar,
+            isFounder: meta.isFounder,
+            msg,
+          };
+          void getRoomBus()
+            .publish(cmdChannel(meta.roomCode), JSON.stringify(cmd))
+            .catch(() => {});
+          return;
         }
-
-        if (player.finished) {
-          checkAllFinished(room);
-        }
+        sendJson(ws, { type: 'room:error', message: 'You are not in a room.' });
+        return;
       }
+
+      await handleRoomAction(
+        room,
+        {
+          userId: meta.userId,
+          username: meta.username,
+          avatar: meta.avatar,
+          isFounder: meta.isFounder,
+        },
+        type,
+        msg,
+        now,
+        (message) => sendJson(ws, { type: 'room:error', message })
+      );
     };
 
     // Serialize async message processing per socket to prevent state races.

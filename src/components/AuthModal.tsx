@@ -125,14 +125,22 @@ export const AuthModal: React.FC<AuthModalProps> = ({
   };
 
   return (
-    <div className="fixed inset-0 z-30 flex items-center justify-center bg-[#090b10]/85 p-4 sm:p-6 overflow-y-auto">
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="auth-modal-title"
+      className="fixed inset-0 z-30 flex items-center justify-center bg-[#090b10]/85 p-4 sm:p-6 overflow-y-auto"
+    >
       <div className="w-full max-w-md bg-[#12151d] border border-white/15 p-6 sm:p-8 flex flex-col gap-5 my-auto">
         <div className="flex items-start justify-between gap-4">
           <div>
             <span className="text-[11px] font-medium tracking-[0.16em] text-[#94a3b8] uppercase">
               Driver Account
             </span>
-            <h2 className="font-display text-3xl sm:text-4xl font-extrabold italic tracking-tight text-[#f5f2eb] mt-0.5">
+            <h2
+              id="auth-modal-title"
+              className="font-display text-3xl sm:text-4xl font-extrabold italic tracking-tight text-[#f5f2eb] mt-0.5"
+            >
               {mode === 'login' ? 'Sign In' : 'Create Account'}
             </h2>
           </div>

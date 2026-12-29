@@ -17,11 +17,13 @@ import {
   Coins,
 } from 'lucide-react';
 import {
+  ApiErrorCode,
   AuthUser,
   HudSnapshot,
   InputState,
   RaceFeedItem,
   RunSettlementResult,
+  isRetryableRunError,
 } from '../game/types';
 import { DriverIdentity } from './DriverIdentity';
 
@@ -34,6 +36,8 @@ interface GameHUDProps {
   authUser: AuthUser | null;
   scoreSaved: boolean;
   scoreError?: string | null;
+  scoreErrorCode?: ApiErrorCode | null;
+  isOffline?: boolean;
   lastSettlement: RunSettlementResult | null;
   raceFeed: RaceFeedItem[];
   isMuted: boolean;
@@ -61,6 +65,8 @@ export const GameHUD: React.FC<GameHUDProps> = ({
   authUser,
   scoreSaved,
   scoreError = null,
+  scoreErrorCode = null,
+  isOffline = false,
   lastSettlement,
   raceFeed,
   isMuted,
@@ -495,13 +501,21 @@ export const GameHUD: React.FC<GameHUDProps> = ({
 
       {/* PAUSE MODAL */}
       {hud.status === 'PAUSED' && (
-        <div className="fixed inset-0 z-20 flex items-center justify-center bg-[#090b10]/80 p-6">
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="pause-modal-title"
+          className="fixed inset-0 z-20 flex items-center justify-center bg-[#090b10]/80 p-6"
+        >
           <div className="w-full max-w-sm bg-[#12151d] border border-white/15 p-7 flex flex-col gap-6">
             <div>
               <span className="text-xs font-medium tracking-[0.18em] text-[#94a3b8] uppercase">
                 Sector {hud.sector} · {hud.distanceKm.toFixed(2)} km
               </span>
-              <h2 className="font-display text-4xl font-extrabold italic tracking-tight text-[#f5f2eb] mt-1">
+              <h2
+                id="pause-modal-title"
+                className="font-display text-4xl font-extrabold italic tracking-tight text-[#f5f2eb] mt-1"
+              >
                 Race Paused
               </h2>
             </div>
@@ -537,13 +551,21 @@ export const GameHUD: React.FC<GameHUDProps> = ({
 
       {/* SOLO GAME OVER MODAL */}
       {hud.status === 'GAME_OVER' && !hud.isMultiplayer && (
-        <div className="fixed inset-0 z-20 flex items-center justify-center bg-[#090b10]/85 p-4 sm:p-6 overflow-y-auto">
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="gameover-modal-title"
+          className="fixed inset-0 z-20 flex items-center justify-center bg-[#090b10]/85 p-4 sm:p-6 overflow-y-auto"
+        >
           <div className="w-full max-w-md bg-[#12151d] border border-white/15 p-6 sm:p-8 flex flex-col gap-5 my-auto">
             <div className="flex flex-col gap-1">
               <span className="text-xs font-medium tracking-[0.18em] text-[#e63946] uppercase">
                 {hud.armor <= 0 ? 'Chassis Wrecked' : 'Clock Expired'} · Sector {hud.sector}
               </span>
-              <h2 className="font-display text-4xl sm:text-5xl font-extrabold italic tracking-tight text-[#f5f2eb]">
+              <h2
+                id="gameover-modal-title"
+                className="font-display text-4xl sm:text-5xl font-extrabold italic tracking-tight text-[#f5f2eb]"
+              >
                 Run Complete
               </h2>
             </div>
@@ -634,15 +656,18 @@ export const GameHUD: React.FC<GameHUDProps> = ({
                   )}
                 </span>
                 <div className="flex items-center gap-3">
-                  {!scoreSaved && scoreError && onRetrySaveScore && (
-                    <button
-                      type="button"
-                      onClick={onRetrySaveScore}
-                      className="text-[#e63946] hover:underline font-semibold cursor-pointer whitespace-nowrap"
-                    >
-                      Retry
-                    </button>
-                  )}
+                  {!scoreSaved &&
+                    scoreError &&
+                    onRetrySaveScore &&
+                    isRetryableRunError(scoreErrorCode) && (
+                      <button
+                        type="button"
+                        onClick={onRetrySaveScore}
+                        className="text-[#e63946] hover:underline font-semibold cursor-pointer whitespace-nowrap"
+                      >
+                        Retry
+                      </button>
+                    )}
                   <button
                     type="button"
                     onClick={onOpenLeaderboard}
@@ -655,7 +680,9 @@ export const GameHUD: React.FC<GameHUDProps> = ({
               </div>
             ) : (
               <div className="flex items-center justify-between gap-3 px-3.5 py-2.5 bg-[#0c0e12] border border-white/10 text-xs">
-                <span className="text-[#94a3b8]">Playing as Guest</span>
+                <span className="text-[#94a3b8]">
+                  {isOffline ? 'Playing Offline · Guest Mode' : 'Playing as Guest'}
+                </span>
                 <button
                   type="button"
                   onClick={onOpenAuthForScore}

@@ -104,7 +104,12 @@ export const GarageDrawer: React.FC<GarageDrawerProps> = ({
   };
 
   return (
-    <div className="fixed inset-0 z-40 flex justify-end bg-[#090b10]/82">
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="garage-title"
+      className="fixed inset-0 z-40 flex justify-end bg-[#090b10]/82"
+    >
       {/* Backdrop click closes */}
       <button
         type="button"
@@ -121,7 +126,10 @@ export const GarageDrawer: React.FC<GarageDrawerProps> = ({
             <span className="text-[11px] font-medium tracking-[0.16em] text-[#94a3b8] uppercase">
               Garage · {unlockedTotalCount}/{CAR_SPECS.length} Unlocked
             </span>
-            <h2 className="font-display text-2xl sm:text-3xl font-extrabold italic tracking-tight text-[#f5f2eb]">
+            <h2
+              id="garage-title"
+              className="font-display text-2xl sm:text-3xl font-extrabold italic tracking-tight text-[#f5f2eb]"
+            >
               Showroom &amp; Tuning
             </h2>
           </div>

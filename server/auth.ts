@@ -13,9 +13,12 @@ import {
   type CarUpgrades,
   type GhostSample,
   type SoloGameMode,
+  MAX_UPGRADE_STAGE,
   VALID_GAME_MODES,
   computeUpgradedSpec,
+  sanitizeUpgrades,
 } from '../src/game/progression.ts';
+import type { ApiErrorCode } from '../src/game/errorCodes.ts';
 import { getCarSpec } from '../src/game/vehicles.ts';
 
 function resolveSessionSecret(): string {
@@ -164,15 +167,40 @@ export interface AuthenticatedRequest extends Request {
   authSource?: 'cookie' | 'bearer';
 }
 
+export type UpgradeTuple = [number, number, number, number];
+
 export interface RunTokenPayload {
   uid: number;
   car: string;
   mode: SoloGameMode;
   mp: boolean;
+  up?: UpgradeTuple;
   room?: string;
   matchId?: string;
   iat: number;
   nonce: string;
+}
+
+export function upgradesToTuple(upgrades?: Partial<CarUpgrades> | null): UpgradeTuple {
+  const clean = sanitizeUpgrades(upgrades);
+  return [clean.engine, clean.nitro, clean.tires, clean.armor];
+}
+
+export function upgradesMatchTuple(
+  upgrades: CarUpgrades,
+  tuple?: UpgradeTuple | unknown
+): boolean {
+  if (tuple === undefined || tuple === null) return true;
+  if (!Array.isArray(tuple) || tuple.length !== 4) return false;
+  const clamp = (v: unknown) =>
+    typeof v === 'number' && Number.isInteger(v) && v >= 0 && v <= MAX_UPGRADE_STAGE;
+  if (!tuple.every(clamp)) return false;
+  return (
+    upgrades.engine === tuple[0] &&
+    upgrades.nitro === tuple[1] &&
+    upgrades.tires === tuple[2] &&
+    upgrades.armor === tuple[3]
+  );
 }
 
 /**
@@ -696,6 +724,7 @@ export function signRunToken(params: {
   userId: number;
   carSpec: string;
   gameMode: SoloGameMode;
+  upgrades?: CarUpgrades;
   isMultiplayer?: boolean;
   roomCode?: string;
   matchId?: string;
@@ -711,12 +740,14 @@ export function signRunToken(params: {
     isMp && typeof params.matchId === 'string' && /^[A-Za-z0-9_-]{8,64}$/.test(params.matchId.trim())
       ? params.matchId.trim()
       : undefined;
+  const up = params.upgrades ? upgradesToTuple(params.upgrades) : undefined;
 
   const payload: RunTokenPayload = {
     uid: params.userId,
     car: params.carSpec,
     mode: params.gameMode,
     mp: isMp,
+    ...(up ? { up } : {}),
     ...(cleanRoom ? { room: cleanRoom } : {}),
     ...(cleanMatchId ? { matchId: cleanMatchId } : {}),
     iat: startedAt,
@@ -738,17 +769,23 @@ export function signRunToken(params: {
 export function verifyRunToken(
   rawToken: unknown,
   expectedUserId: number
-): { ok: true; payload: RunTokenPayload; elapsedMs: number } | { ok: false; error: string } {
+):
+  | { ok: true; payload: RunTokenPayload; elapsedMs: number }
+  | { ok: false; error: string; code: ApiErrorCode } {
   if (typeof rawToken !== 'string' || rawToken.length < 24 || rawToken.length > 640) {
-    return { ok: false, error: 'Missing or invalid run token. Start a new run to submit.' };
+    return {
+      ok: false,
+      error: 'Missing or invalid run token. Start a new run to submit.',
+      code: 'RUN_TOKEN_MISSING',
+    };
   }
   const parts = rawToken.split('.');
   if (parts.length !== 2) {
-    return { ok: false, error: 'Invalid run token format.' };
+    return { ok: false, error: 'Invalid run token format.', code: 'RUN_TOKEN_INVALID' };
   }
   const [payloadB64, sigB64] = parts;
   if (!payloadB64 || !sigB64) {
-    return { ok: false, error: 'Invalid run token format.' };
+    return { ok: false, error: 'Invalid run token format.', code: 'RUN_TOKEN_INVALID' };
   }
 
   try {
@@ -760,7 +797,7 @@ export function verifyRunToken(
     const sigBuf = Buffer.from(sigB64, 'utf8');
     const expBuf = Buffer.from(expectedSig, 'utf8');
     if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) {
-      return { ok: false, error: 'Run token signature check failed.' };
+      return { ok: false, error: 'Run token signature check failed.', code: 'RUN_TOKEN_INVALID' };
     }
 
     const decoded = JSON.parse(
@@ -780,20 +817,28 @@ export function verifyRunToken(
       decoded.nonce.length < 16 ||
       decoded.nonce.length > 64
     ) {
-      return { ok: false, error: 'Malformed run token payload.' };
+      return { ok: false, error: 'Malformed run token payload.', code: 'RUN_TOKEN_INVALID' };
     }
 
     if (decoded.uid !== expectedUserId) {
-      return { ok: false, error: 'Run token does not belong to this account.' };
+      return {
+        ok: false,
+        error: 'Run token does not belong to this account.',
+        code: 'RUN_OWNER_MISMATCH',
+      };
     }
 
     const elapsedMs = Date.now() - decoded.iat;
     if (elapsedMs < MIN_RUN_DURATION_MS) {
-      return { ok: false, error: 'Run ended too quickly to record.' };
+      return { ok: false, error: 'Run ended too quickly to record.', code: 'RUN_TOO_SHORT' };
     }
     const maxDurationMs = getMaxRunDurationMs(decoded.mode as SoloGameMode);
     if (elapsedMs > maxDurationMs) {
-      return { ok: false, error: 'Run token expired for this game mode.' };
+      return {
+        ok: false,
+        error: 'Run token expired for this game mode.',
+        code: 'RUN_TOKEN_EXPIRED',
+      };
     }
 
     return {
@@ -802,7 +847,7 @@ export function verifyRunToken(
       elapsedMs,
     };
   } catch {
-    return { ok: false, error: 'Invalid run token.' };
+    return { ok: false, error: 'Invalid run token.', code: 'RUN_TOKEN_INVALID' };
   }
 }
 
@@ -877,6 +922,37 @@ function computeRunPhysicsBounds(params: {
   };
 }
 
+export function computeAuthoritativeMpMaxScore(input: {
+  carSpec: string;
+  upgrades: CarUpgrades;
+  gameMode: SoloGameMode;
+  elapsedMs: number;
+  distanceKm: number;
+  sector: number;
+  nearMisses: number;
+  takedowns: number;
+}): number {
+  const { elapsedSec, modeScoreMult, effectiveSector, theoreticalPeak } = computeRunPhysicsBounds({
+    carSpec: input.carSpec,
+    upgrades: input.upgrades,
+    gameMode: input.gameMode,
+    elapsedMs: input.elapsedMs,
+    sector: input.sector,
+  });
+
+  // Bound passive score by both elapsed time and actual distance covered.
+  const passiveByTime = elapsedSec * theoreticalPeak * 0.14 * 8.5 * modeScoreMult;
+  const distanceHours = Math.max(0, input.distanceKm) / ARCADE_DISTANCE_SCALE;
+  const passiveByDistance = distanceHours * 3600 * 0.14 * 8.5 * modeScoreMult + 350;
+  const passiveCap = Math.min(passiveByTime, passiveByDistance);
+  const sectorBonusCap = ((effectiveSector * (effectiveSector + 1)) / 2) * 1000 * modeScoreMult;
+  const eventBonusCap =
+    (Math.max(0, input.nearMisses) * 1800 + Math.max(0, input.takedowns) * 4000) * modeScoreMult;
+  const earlyPickupGrace = Math.min(1200, elapsedSec * 220) * modeScoreMult;
+
+  return Math.max(0, Math.ceil(passiveCap + sectorBonusCap + eventBonusCap + earlyPickupGrace));
+}
+
 export function validateRunMetrics(input: {
   carSpec: string;
   upgrades: CarUpgrades;
@@ -890,7 +966,7 @@ export function validateRunMetrics(input: {
   nearMisses: number;
   takedowns: number;
   bossesDefeated: number;
-}): { ok: true } | { ok: false; error: string } {
+}): { ok: true } | { ok: false; error: string; code: ApiErrorCode } {
   const {
     elapsedSec,
     modeScoreMult,
@@ -907,39 +983,67 @@ export function validateRunMetrics(input: {
   });
 
   if (input.elapsedMs > getMaxRunDurationMs(input.gameMode)) {
-    return { ok: false, error: 'Submitted run duration exceeds mode limits.' };
+    return {
+      ok: false,
+      error: 'Submitted run duration exceeds mode limits.',
+      code: 'TELEMETRY_BOUNDS',
+    };
   }
 
   if (input.peakSpeedKmh > maxPlausiblePeakKmh) {
-    return { ok: false, error: 'Submitted peak speed exceeds vehicle limits.' };
+    return {
+      ok: false,
+      error: 'Submitted peak speed exceeds vehicle limits.',
+      code: 'TELEMETRY_BOUNDS',
+    };
   }
 
   const maxPlausibleDistanceKm =
     (elapsedSec / 3600) * theoreticalPeak * ARCADE_DISTANCE_SCALE * 1.15 + 0.15;
   if (input.distanceKm > maxPlausibleDistanceKm) {
-    return { ok: false, error: 'Submitted distance exceeds elapsed time limit.' };
+    return {
+      ok: false,
+      error: 'Submitted distance exceeds elapsed time limit.',
+      code: 'TELEMETRY_BOUNDS',
+    };
   }
 
   if (input.sector > maxElapsedSector + 1) {
-    return { ok: false, error: 'Submitted sector exceeds elapsed time limit.' };
+    return {
+      ok: false,
+      error: 'Submitted sector exceeds elapsed time limit.',
+      code: 'TELEMETRY_BOUNDS',
+    };
   }
 
   const maxPlausibleSector = Math.floor(input.distanceKm / SECTOR_LENGTH_KM) + 1;
   if (input.sector > maxPlausibleSector + 1) {
-    return { ok: false, error: 'Submitted sector exceeds distance covered.' };
+    return {
+      ok: false,
+      error: 'Submitted sector exceeds distance covered.',
+      code: 'TELEMETRY_BOUNDS',
+    };
   }
 
   // Bosses spawn on even solo sectors only (sector 2, 4, 6...).
   const maxBossesBySector = input.isMultiplayer ? 0 : Math.floor(effectiveSector / 2);
   if (input.bossesDefeated > maxBossesBySector) {
-    return { ok: false, error: 'Submitted boss count exceeds reachable sectors.' };
+    return {
+      ok: false,
+      error: 'Submitted boss count exceeds reachable sectors.',
+      code: 'TELEMETRY_BOUNDS',
+    };
   }
 
   // Smoothly scale counters with real elapsed time (no large flat bonus at t=0).
   const maxNearMisses = Math.ceil(elapsedSec * 4.5 + 2);
   const maxTakedowns = Math.ceil(elapsedSec * 0.65 + 1);
   if (input.nearMisses > maxNearMisses || input.takedowns > maxTakedowns) {
-    return { ok: false, error: 'Submitted run counters exceed elapsed time limits.' };
+    return {
+      ok: false,
+      error: 'Submitted run counters exceed elapsed time limits.',
+      code: 'TELEMETRY_BOUNDS',
+    };
   }
 
   // Use clamped effectiveSector instead of raw client sector to prevent quadratic inflation.
@@ -951,7 +1055,11 @@ export function validateRunMetrics(input: {
   const maxPlausibleScore = Math.ceil(passiveCap + sectorBonusCap + eventBonusCap + 5_000);
 
   if (input.score > maxPlausibleScore) {
-    return { ok: false, error: 'Submitted score exceeds realistic bounds for this run.' };
+    return {
+      ok: false,
+      error: 'Submitted score exceeds realistic bounds for this run.',
+      code: 'TELEMETRY_BOUNDS',
+    };
   }
 
   return { ok: true };
@@ -965,13 +1073,17 @@ export function validateGhostReplayConsistency(input: {
   elapsedMs: number;
   distanceKm: number;
   sector: number;
-}): { ok: true } | { ok: false; error: string } {
+}): { ok: true } | { ok: false; error: string; code: ApiErrorCode } {
   const samples = input.ghostSamples;
   if (!Array.isArray(samples) || samples.length === 0) {
     return { ok: true };
   }
   if (samples.length > MAX_GHOST_SAMPLES) {
-    return { ok: false, error: 'Ghost replay exceeds maximum sample count.' };
+    return {
+      ok: false,
+      error: 'Ghost replay exceeds maximum sample count.',
+      code: 'GHOST_INVALID',
+    };
   }
 
   const { maxPlausiblePeakKmh } = computeRunPhysicsBounds({
@@ -992,35 +1104,35 @@ export function validateGhostReplayConsistency(input: {
   for (let i = 0; i < samples.length; i++) {
     const sample = samples[i];
     if (!sample || typeof sample !== 'object') {
-      return { ok: false, error: 'Malformed ghost replay sample.' };
+      return { ok: false, error: 'Malformed ghost replay sample.', code: 'GHOST_INVALID' };
     }
     const { t, d, x } = sample;
     if (!Number.isFinite(t) || !Number.isFinite(d) || !Number.isFinite(x)) {
-      return { ok: false, error: 'Ghost replay contains non-finite telemetry.' };
+      return { ok: false, error: 'Ghost replay contains non-finite telemetry.', code: 'GHOST_INVALID' };
     }
     if (t < 0 || t > maxAllowedTimeSec) {
-      return { ok: false, error: 'Ghost replay timestamp exceeds run duration.' };
+      return { ok: false, error: 'Ghost replay timestamp exceeds run duration.', code: 'GHOST_INVALID' };
     }
     if (d < 0) {
-      return { ok: false, error: 'Ghost replay distance cannot be negative.' };
+      return { ok: false, error: 'Ghost replay distance cannot be negative.', code: 'GHOST_INVALID' };
     }
     if (x < -1.0 || x > 1.0) {
-      return { ok: false, error: 'Ghost replay lateral position is out of bounds.' };
+      return { ok: false, error: 'Ghost replay lateral position is out of bounds.', code: 'GHOST_INVALID' };
     }
 
     if (i === 0) {
       const initialAllowedKm = (t + 0.5) * maxKmPerSec + 0.1;
       if (d > initialAllowedKm) {
-        return { ok: false, error: 'Ghost replay starts at an implausible distance.' };
+        return { ok: false, error: 'Ghost replay starts at an implausible distance.', code: 'GHOST_INVALID' };
       }
       anchorT = t;
       anchorD = d;
     } else {
       if (t < prevT) {
-        return { ok: false, error: 'Ghost replay timestamps must be non-decreasing.' };
+        return { ok: false, error: 'Ghost replay timestamps must be non-decreasing.', code: 'GHOST_INVALID' };
       }
       if (d < prevD) {
-        return { ok: false, error: 'Ghost replay distances must be non-decreasing.' };
+        return { ok: false, error: 'Ghost replay distances must be non-decreasing.', code: 'GHOST_INVALID' };
       }
 
       // Enforce per-step kinematic bound regardless of how small deltaT is.
@@ -1028,7 +1140,7 @@ export function validateGhostReplayConsistency(input: {
       const deltaD = d - prevD;
       const maxStepKm = deltaT * maxKmPerSec + GHOST_STEP_ROUNDING_TOLERANCE_KM;
       if (deltaD > maxStepKm) {
-        return { ok: false, error: 'Ghost replay segment speed exceeds vehicle limits.' };
+        return { ok: false, error: 'Ghost replay segment speed exceeds vehicle limits.', code: 'GHOST_INVALID' };
       }
 
       // Also verify cumulative window velocity so repeated micro-steps cannot stack.
@@ -1037,7 +1149,7 @@ export function validateGhostReplayConsistency(input: {
         const windowD = d - anchorD;
         const impliedWindowKmh = (windowD * 3600) / (windowT * ARCADE_DISTANCE_SCALE);
         if (impliedWindowKmh > maxPlausiblePeakKmh * 1.08 + 15) {
-          return { ok: false, error: 'Ghost replay sustained speed exceeds vehicle limits.' };
+          return { ok: false, error: 'Ghost replay sustained speed exceeds vehicle limits.', code: 'GHOST_INVALID' };
         }
         anchorT = t;
         anchorD = d;
@@ -1050,7 +1162,11 @@ export function validateGhostReplayConsistency(input: {
 
   const lastSample = samples[samples.length - 1];
   if (Math.abs(lastSample.d - input.distanceKm) > GHOST_FINAL_DISTANCE_TOLERANCE_KM) {
-    return { ok: false, error: 'Ghost replay distance does not match submitted run distance.' };
+    return {
+      ok: false,
+      error: 'Ghost replay distance does not match submitted run distance.',
+      code: 'GHOST_INVALID',
+    };
   }
 
   return { ok: true };
@@ -1104,13 +1220,13 @@ export async function requireAuth(
   try {
     await resolveRequestAuth(req);
     if (!req.user) {
-      res.status(401).json({ error: 'Authentication required.' });
+      res.status(401).json({ error: 'Authentication required.', code: 'AUTH_REQUIRED' });
       return;
     }
     next();
   } catch (err) {
     console.error('Auth verification error:', err);
-    res.status(500).json({ error: 'Unable to verify session right now.' });
+    res.status(500).json({ error: 'Unable to verify session right now.', code: 'SERVER_ERROR' });
   }
 }
 
