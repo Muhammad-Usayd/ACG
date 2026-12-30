@@ -143,5 +143,94 @@ describe('RoomBus and RESP2 protocol', () => {
       await busA.close();
       await busB.close();
     });
+
+    it('queues messages published before AUTH +OK and flushes them once authenticated', async () => {
+      const delayedAuthCommands: string[] = [];
+      const receivedEvents: string[] = [];
+      const serverSockets = new Set<net.Socket>();
+      let releaseAuth!: () => void;
+      const authGate = new Promise<void>((resolve) => {
+        releaseAuth = resolve;
+      });
+      const sawAuthSockets: net.Socket[] = [];
+
+      const delayedServer = net.createServer((sock) => {
+        serverSockets.add(sock);
+        const parser = new RespStreamParser();
+        let authed = false;
+        sock.on('data', (chunk) => {
+          const buf = typeof chunk === 'string' ? Buffer.from(chunk) : chunk;
+          for (const frame of parser.push(buf)) {
+            if (!Array.isArray(frame) || frame.length === 0) continue;
+            const args = frame.map((item) => String(item ?? ''));
+            const cmd = args[0].toUpperCase();
+            if (cmd === 'AUTH') {
+              delayedAuthCommands.push(args[1] ?? '');
+              sawAuthSockets.push(sock);
+              void authGate.then(() => {
+                authed = true;
+                if (!sock.destroyed) sock.write('+OK\r\n');
+              });
+            } else if (cmd === 'SELECT') {
+              if (!authed) {
+                receivedEvents.push(`PRE_AUTH:${cmd}`);
+              }
+              sock.write('+OK\r\n');
+            } else if (cmd === 'SUBSCRIBE') {
+              if (!authed) {
+                receivedEvents.push(`PRE_AUTH:${cmd}`);
+              }
+              for (const channel of args.slice(1)) {
+                sock.write(encodeRespCommand(['subscribe', channel, '1']));
+              }
+            } else if (cmd === 'PUBLISH') {
+              if (!authed) {
+                receivedEvents.push(`PRE_AUTH:${cmd}`);
+              } else {
+                receivedEvents.push(args[2] ?? '');
+              }
+              sock.write(':1\r\n');
+            }
+          }
+        });
+        sock.on('close', () => serverSockets.delete(sock));
+      });
+
+      const delayedPort = await new Promise<number>((resolve) => {
+        delayedServer.listen(0, '127.0.0.1', () => {
+          const addr = delayedServer.address();
+          resolve(typeof addr === 'object' && addr ? addr.port : 0);
+        });
+      });
+
+      const bus = createRoomBus(`redis://:delayedpass@127.0.0.1:${delayedPort}/1`);
+      await bus.subscribe('redline:room:QUEUE1:evt', () => {});
+      await bus.publish('redline:room:QUEUE1:evt', 'first-queued');
+      await bus.publish('redline:room:QUEUE1:evt', 'second-queued');
+
+      await new Promise((r) => setTimeout(r, 60));
+      expect(sawAuthSockets.length).toBeGreaterThanOrEqual(2);
+      expect(receivedEvents).toEqual([]);
+
+      releaseAuth();
+      await new Promise((r) => setTimeout(r, 80));
+
+      expect(delayedAuthCommands).toContain('delayedpass');
+      expect(receivedEvents).toEqual(['first-queued', 'second-queued']);
+
+      await bus.close();
+      for (const s of serverSockets) s.destroy();
+      await new Promise<void>((resolve) => delayedServer.close(() => resolve()));
+    });
+  });
+
+  it('distinguishes RESP2 error frames from simple string OK', () => {
+    const parser = new RespStreamParser();
+    const frames = parser.pushFrames(Buffer.from('-ERR invalid password\r\n-OK\r\n+OK\r\n', 'utf8'));
+    expect(frames).toEqual([
+      { value: 'ERR invalid password', isError: true },
+      { value: 'OK', isError: true },
+      { value: 'OK', isError: false },
+    ]);
   });
 });

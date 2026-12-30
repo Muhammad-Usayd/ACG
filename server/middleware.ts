@@ -9,7 +9,6 @@ import {
   type Store,
 } from 'express-rate-limit';
 import helmet from 'helmet';
-import zlib from 'node:zlib';
 import {
   type AuthenticatedRequest,
   ScryptBusyError,
@@ -34,13 +33,11 @@ import {
 import { AVATAR_PRESETS, isValidAvatarValue } from '../src/game/avatars.ts';
 
 const AVATAR_PRESET_MAP = new Map(AVATAR_PRESETS.map((p) => [p.id, p.dataUrl]));
-const JSON_COMPRESS_MIN_BYTES = 1024;
-const JSON_COMPRESS_MAX_BYTES = 512 * 1024;
 const MAX_AVATAR_DIMENSION_PX = 512;
 const DB_RETRY_BASE_MS = 5_000;
 const DB_RETRY_MAX_MS = 30_000;
 
-const MAX_ACTIVE_SOLO_RUNS = 10_000;
+const MAX_ACTIVE_SOLO_RUNS = 2_500;
 const activeSoloRuns = new Map<number, { nonce: string; startedAt: number; expiresAt: number }>();
 
 export function cacheActiveSoloRun(
@@ -105,7 +102,7 @@ export async function isActiveSoloRunNonce(userId: number, nonce: string): Promi
 const ACCOUNT_BACKOFF_WINDOW_MS = 15 * 60_000;
 const ACCOUNT_BACKOFF_FREE_ATTEMPTS = 5;
 const ACCOUNT_BACKOFF_MAX_MS = 5 * 60_000;
-const MAX_ACCOUNT_BACKOFF_ENTRIES = 10_000;
+const MAX_ACCOUNT_BACKOFF_ENTRIES = 1_500;
 
 interface AccountFailureState {
   count: number;
@@ -450,76 +447,6 @@ export function createCorsMiddleware(allowedOrigins: Set<string>) {
   return cors(corsOptionsDelegate);
 }
 
-export function compressJsonMiddleware(req: Request, res: Response, next: NextFunction): void {
-  if (req.path.startsWith('/auth/')) {
-    next();
-    return;
-  }
-  const originalJson = res.json.bind(res);
-  res.json = ((body: unknown) => {
-    if (res.headersSent || req.method === 'HEAD') {
-      return originalJson(body);
-    }
-    const acceptEncoding = String(req.headers['accept-encoding'] || '');
-    if (!acceptEncoding) {
-      return originalJson(body);
-    }
-    let payload: Buffer;
-    try {
-      payload = Buffer.from(JSON.stringify(body), 'utf8');
-    } catch {
-      return originalJson(body);
-    }
-    if (payload.length < JSON_COMPRESS_MIN_BYTES || payload.length > JSON_COMPRESS_MAX_BYTES) {
-      return originalJson(body);
-    }
-
-    res.vary('Accept-Encoding');
-    res.setHeader('Content-Type', 'application/json; charset=utf-8');
-
-    if (/\bbr\b/i.test(acceptEncoding)) {
-      zlib.brotliCompress(
-        payload,
-        { params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 2 } },
-        (err, compressed) => {
-          if (err || res.headersSent) {
-            if (!res.headersSent) {
-              res.setHeader('Content-Length', String(payload.length));
-              res.end(payload);
-            }
-            return;
-          }
-          res.setHeader('Content-Encoding', 'br');
-          res.setHeader('Content-Length', String(compressed.length));
-          res.end(compressed);
-        }
-      );
-      return res;
-    }
-
-    if (/\bgzip\b/i.test(acceptEncoding)) {
-      zlib.gzip(payload, { level: 3 }, (err, compressed) => {
-        if (err || res.headersSent) {
-          if (!res.headersSent) {
-            res.setHeader('Content-Length', String(payload.length));
-            res.end(payload);
-          }
-          return;
-        }
-        res.setHeader('Content-Encoding', 'gzip');
-        res.setHeader('Content-Length', String(compressed.length));
-        res.end(compressed);
-      });
-      return res;
-    }
-
-    res.setHeader('Content-Length', String(payload.length));
-    res.end(payload);
-    return res;
-  }) as Response['json'];
-  next();
-}
-
 export function handleScryptBusy(err: unknown, res: Response): boolean {
   if (err instanceof ScryptBusyError || (err as { status?: number })?.status === 503) {
     res.status(503).json({ error: 'Authentication service is busy. Please try again shortly.' });
@@ -528,7 +455,7 @@ export function handleScryptBusy(err: unknown, res: Response): boolean {
   return false;
 }
 
-const MAX_RATE_FALLBACK_ENTRIES = 10_000;
+const MAX_RATE_FALLBACK_ENTRIES = 2_500;
 
 export class DbRateLimitStore implements Store {
   readonly prefix: string;

@@ -1,5 +1,5 @@
 import React, { useRef, useState } from 'react';
-import { X, Save, Eye, EyeOff, Upload, Trash2, User } from 'lucide-react';
+import { X, Save, Upload, Trash2, User } from 'lucide-react';
 import { API_URL, apiFetch, readJsonResponse } from '../api';
 import {
   AVATAR_PRESETS,
@@ -8,27 +8,13 @@ import {
 } from '../game/avatars';
 import { AuthUser } from '../game/types';
 import { DriverIdentity } from './DriverIdentity';
+import { PasswordInputWithStrength } from './PasswordInputWithStrength';
 
 interface ProfileModalProps {
   authToken: string;
   authUser: AuthUser;
   onClose: () => void;
   onUpdated: (token: string, user: AuthUser) => void;
-}
-
-function getPasswordStrength(pw: string): { label: string; score: number; color: string } {
-  if (!pw) return { label: '', score: 0, color: 'bg-white/10' };
-  let score = 0;
-  if (pw.length >= 10) score += 1;
-  if (pw.length >= 14) score += 1;
-  if (/[a-z]/.test(pw) && /[A-Z]/.test(pw)) score += 1;
-  if (/\d/.test(pw) || /[^a-zA-Z0-9]/.test(pw)) score += 1;
-  if (/^(.)\1+$/.test(pw)) score = 0;
-
-  if (score <= 1) return { label: 'Weak', score: 1, color: 'bg-[#ef4444]' };
-  if (score === 2) return { label: 'Fair', score: 2, color: 'bg-[#f59e0b]' };
-  if (score === 3) return { label: 'Good', score: 3, color: 'bg-[#38bdf8]' };
-  return { label: 'Strong', score: 4, color: 'bg-[#10b981]' };
 }
 
 export const ProfileModal: React.FC<ProfileModalProps> = ({
@@ -46,16 +32,12 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
   const [currentPassword, setCurrentPassword] = useState('');
   const [newPassword, setNewPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
-  const [showCurrentPassword, setShowCurrentPassword] = useState(false);
-  const [showNewPassword, setShowNewPassword] = useState(false);
-  const [showConfirmPassword, setShowConfirmPassword] = useState(false);
 
   const [error, setError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   const previewAvatarSrc = resolveAvatarSrc(selectedAvatar, API_URL);
-  const strength = getPasswordStrength(newPassword);
 
   const handleFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -86,8 +68,8 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
         setError('Enter your current password to set a new password.');
         return;
       }
-      if (newPassword.length < 10 || newPassword.length > 72) {
-        setError('New password must be 10–72 characters.');
+      if (newPassword.length < 8 || newPassword.length > 72) {
+        setError('New password must be 8–72 characters.');
         return;
       }
       if (/^(.)\1+$/.test(newPassword)) {
@@ -292,9 +274,6 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
                 setCurrentPassword('');
                 setNewPassword('');
                 setConfirmPassword('');
-                setShowCurrentPassword(false);
-                setShowNewPassword(false);
-                setShowConfirmPassword(false);
                 setError(null);
               }}
               className="self-start text-xs font-semibold text-[#f59e0b] hover:text-[#fbbf24] cursor-pointer"
@@ -304,90 +283,33 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
 
             {changePassword && (
               <>
-                <label className="flex flex-col gap-1.5">
-                  <span className="text-xs font-medium text-[#cbd5e1]">Current Password</span>
-                  <div className="relative flex items-center">
-                    <input
-                      type={showCurrentPassword ? 'text' : 'password'}
-                      value={currentPassword}
-                      onChange={(e) => setCurrentPassword(e.target.value)}
-                      placeholder="Enter current password"
-                      autoComplete="current-password"
-                      maxLength={72}
-                      className="w-full h-11 pl-3.5 pr-11 bg-[#0c0e12] border border-white/15 text-[#f5f2eb] text-sm focus:outline-none focus:border-[#e63946]"
-                    />
-                    <button
-                      type="button"
-                      onClick={() => setShowCurrentPassword((prev) => !prev)}
-                      aria-label={showCurrentPassword ? 'Hide current password' : 'Show current password'}
-                      className="absolute right-0 top-0 h-11 w-11 flex items-center justify-center text-[#94a3b8] hover:text-[#f5f2eb] cursor-pointer"
-                    >
-                      {showCurrentPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
-                    </button>
-                  </div>
-                </label>
+                <PasswordInputWithStrength
+                  label="Current Password"
+                  value={currentPassword}
+                  onChange={setCurrentPassword}
+                  placeholder="Enter current password"
+                  autoComplete="current-password"
+                  toggleAriaLabel="current password"
+                />
 
-                <label className="flex flex-col gap-1.5">
-                  <span className="text-xs font-medium text-[#cbd5e1]">New Password</span>
-                  <div className="relative flex items-center">
-                    <input
-                      type={showNewPassword ? 'text' : 'password'}
-                      value={newPassword}
-                      onChange={(e) => setNewPassword(e.target.value)}
-                      placeholder="Minimum 10 characters"
-                      autoComplete="new-password"
-                      maxLength={72}
-                      className="w-full h-11 pl-3.5 pr-11 bg-[#0c0e12] border border-white/15 text-[#f5f2eb] text-sm focus:outline-none focus:border-[#e63946]"
-                    />
-                    <button
-                      type="button"
-                      onClick={() => setShowNewPassword((prev) => !prev)}
-                      aria-label={showNewPassword ? 'Hide new password' : 'Show new password'}
-                      className="absolute right-0 top-0 h-11 w-11 flex items-center justify-center text-[#94a3b8] hover:text-[#f5f2eb] cursor-pointer"
-                    >
-                      {showNewPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
-                    </button>
-                  </div>
-                  <div className="flex flex-col gap-1 pt-0.5">
-                    <div className="flex gap-1" aria-hidden="true">
-                      {[1, 2, 3, 4].map((step) => (
-                        <span
-                          key={step}
-                          className={`h-1 flex-1 transition-colors ${
-                            step <= strength.score ? strength.color : 'bg-white/10'
-                          }`}
-                        />
-                      ))}
-                    </div>
-                    <div className="flex items-center justify-between text-[10px] text-[#94a3b8]">
-                      <span>10–72 characters. Mix letters and numbers for a stronger password.</span>
-                      {strength.label && <span className="font-semibold text-[#cbd5e1]">{strength.label}</span>}
-                    </div>
-                  </div>
-                </label>
+                <PasswordInputWithStrength
+                  label="New Password"
+                  value={newPassword}
+                  onChange={setNewPassword}
+                  placeholder="Minimum 8 characters"
+                  autoComplete="new-password"
+                  showStrength
+                  toggleAriaLabel="new password"
+                />
 
-                <label className="flex flex-col gap-1.5">
-                  <span className="text-xs font-medium text-[#cbd5e1]">Confirm New Password</span>
-                  <div className="relative flex items-center">
-                    <input
-                      type={showConfirmPassword ? 'text' : 'password'}
-                      value={confirmPassword}
-                      onChange={(e) => setConfirmPassword(e.target.value)}
-                      placeholder="Re-enter new password"
-                      autoComplete="new-password"
-                      maxLength={72}
-                      className="w-full h-11 pl-3.5 pr-11 bg-[#0c0e12] border border-white/15 text-[#f5f2eb] text-sm focus:outline-none focus:border-[#e63946]"
-                    />
-                    <button
-                      type="button"
-                      onClick={() => setShowConfirmPassword((prev) => !prev)}
-                      aria-label={showConfirmPassword ? 'Hide confirm new password' : 'Show confirm new password'}
-                      className="absolute right-0 top-0 h-11 w-11 flex items-center justify-center text-[#94a3b8] hover:text-[#f5f2eb] cursor-pointer"
-                    >
-                      {showConfirmPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
-                    </button>
-                  </div>
-                </label>
+                <PasswordInputWithStrength
+                  label="Confirm New Password"
+                  value={confirmPassword}
+                  onChange={setConfirmPassword}
+                  placeholder="Re-enter new password"
+                  autoComplete="new-password"
+                  toggleAriaLabel="confirm new password"
+                />
               </>
             )}
           </div>

@@ -118,6 +118,7 @@ export class GameEngine {
   // Ghost rival state
   private ghostEnabled = false;
   private ghostReplay: GhostReplay | null = null;
+  private lastGhostSampleIdx = 0;
   private recordedGhostSamples: GhostSample[] = [];
   private ghostSampleTimer = 0;
   private ghostSampleInterval = 0.25;
@@ -268,6 +269,7 @@ export class GameEngine {
   public setGhostState(enabled: boolean, replay: GhostReplay | null): void {
     this.ghostEnabled = enabled;
     this.ghostReplay = replay;
+    this.lastGhostSampleIdx = 0;
     this.emitHudSnapshot();
   }
 
@@ -445,6 +447,7 @@ export class GameEngine {
 
     this.status = 'PLAYING';
     this.raceElapsed = 0;
+    this.lastGhostSampleIdx = 0;
     this.playerXOffset = startOffset;
     this.playerVx = 0;
     this.playerYaw = 0;
@@ -1569,16 +1572,24 @@ export class GameEngine {
     }
     const samples = this.ghostReplay.samples;
     if (t <= samples[0].t) {
+      this.lastGhostSampleIdx = 0;
       return { xOffset: samples[0].x, distanceKm: samples[0].d, isNitro: Boolean(samples[0].n) };
     }
-    const last = samples[samples.length - 1];
+    const lastIdx = samples.length - 1;
+    const last = samples[lastIdx];
     if (t >= last.t) {
+      this.lastGhostSampleIdx = Math.max(0, lastIdx - 1);
       return { xOffset: last.x, distanceKm: last.d, isNitro: false };
     }
-    for (let i = 0; i < samples.length - 1; i++) {
+    let startIdx = this.lastGhostSampleIdx;
+    if (startIdx < 0 || startIdx >= lastIdx || t < samples[startIdx].t) {
+      startIdx = 0;
+    }
+    for (let i = startIdx; i < lastIdx; i++) {
       const a = samples[i];
       const b = samples[i + 1];
       if (t >= a.t && t <= b.t) {
+        this.lastGhostSampleIdx = i;
         const span = Math.max(0.001, b.t - a.t);
         const alpha = (t - a.t) / span;
         return {

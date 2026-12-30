@@ -1,4 +1,5 @@
 import './server/env.ts';
+import crypto from 'crypto';
 import express from 'express';
 import http from 'http';
 import path from 'path';
@@ -8,7 +9,6 @@ import { logError, logInfo, requestIdMiddleware } from './server/logger.ts';
 import { getServerMetricsSnapshot } from './server/metrics.ts';
 import {
   apiLimiter,
-  compressJsonMiddleware,
   createCorsMiddleware,
   createCsrfMiddleware,
   createEnsureDbInit,
@@ -37,14 +37,46 @@ async function startServer(): Promise<void> {
   const ensureDbInit = createEnsureDbInit();
   void ensureDbInit();
 
-  app.get('/api/health', (_req, res) => {
+  app.get('/api/health', (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
-    res.json({
+    const configuredSecret = process.env.METRICS_SECRET;
+    let includeDetails = false;
+    if (configuredSecret && configuredSecret.length > 0) {
+      const authHeader = req.headers.authorization;
+      const bearerToken =
+        typeof authHeader === 'string' && authHeader.startsWith('Bearer ')
+          ? authHeader.slice(7).trim()
+          : '';
+      const metricsKeyHeader = req.headers['x-metrics-key'];
+      const metricsKey =
+        typeof metricsKeyHeader === 'string' ? metricsKeyHeader.trim() : '';
+      const candidate = metricsKey || bearerToken;
+      if (candidate.length > 0) {
+        const expectedBuf = Buffer.from(configuredSecret, 'utf8');
+        const providedBuf = Buffer.from(candidate, 'utf8');
+        if (
+          providedBuf.length === expectedBuf.length &&
+          crypto.timingSafeEqual(providedBuf, expectedBuf)
+        ) {
+          includeDetails = true;
+        }
+      }
+    }
+
+    const body: {
+      status: 'ok';
+      uptimeSec: number;
+      dbMode?: ReturnType<typeof getDbMode>;
+      metrics?: ReturnType<typeof getServerMetricsSnapshot>;
+    } = {
       status: 'ok',
-      dbMode: getDbMode(),
       uptimeSec: Math.floor(process.uptime()),
-      metrics: getServerMetricsSnapshot(),
-    });
+    };
+    if (includeDetails) {
+      body.dbMode = getDbMode();
+      body.metrics = getServerMetricsSnapshot();
+    }
+    res.json(body);
   });
 
   app.use('/api', async (_req, res, next) => {
@@ -60,7 +92,6 @@ async function startServer(): Promise<void> {
   });
 
   app.use('/api', apiLimiter);
-  app.use('/api', compressJsonMiddleware);
 
   app.use('/api', createCsrfMiddleware(allowedOrigins));
   app.use(express.json({ limit: '256kb' }));

@@ -371,15 +371,15 @@ export function renderGameFrame(ctx: CanvasRenderingContext2D, state: RenderFram
     const intensity = state.isNitroActive ? 0.28 : 0.12;
     ctx.strokeStyle = `rgba(245, 242, 235, ${intensity})`;
     ctx.lineWidth = 1.5;
+    ctx.beginPath();
     for (let i = 0; i < 12; i++) {
       const side = i % 2 === 0 ? 0 : 1;
       const lx = side === 0 ? 18 + ((i * 19) % 130) : state.width - 18 - ((i * 23) % 130);
       const ly = ((state.globalTime * 1900 + i * 137) % (state.height + 160)) - 80;
-      ctx.beginPath();
       ctx.moveTo(lx, ly);
       ctx.lineTo(lx, ly + 68);
-      ctx.stroke();
     }
+    ctx.stroke();
   }
 
   if (state.duskBlend > 0.02) {
@@ -398,12 +398,12 @@ export function renderGameFrame(ctx: CanvasRenderingContext2D, state: RenderFram
     ctx.save();
     ctx.strokeStyle = `rgba(186, 230, 253, ${(0.34 * state.rainBlend).toFixed(3)})`;
     ctx.lineWidth = 1.2;
+    ctx.beginPath();
     for (const drop of state.rainDrops) {
-      ctx.beginPath();
       ctx.moveTo(drop.x, drop.y);
       ctx.lineTo(drop.x - 5, drop.y + drop.len);
-      ctx.stroke();
     }
+    ctx.stroke();
     ctx.restore();
   }
 

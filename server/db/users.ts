@@ -758,11 +758,12 @@ export async function updateUserProfile(params: {
   username: string;
   usernameLower: string;
   previousUsername?: string;
-  avatar: string | null;
+  avatar?: string | null;
   passwordHash?: string;
 }): Promise<DbUser | undefined> {
   const now = Date.now();
   const usernameChanged = params.username !== params.previousUsername;
+  const hasAvatarUpdate = params.avatar !== undefined;
   const statements: InStatement[] = [];
 
   if (params.passwordHash) {
@@ -784,18 +785,20 @@ export async function updateUserProfile(params: {
     });
   }
 
-  if (params.avatar) {
-    statements.push({
-      sql: `INSERT INTO user_avatars (user_id, avatar, updated_at)
-            VALUES (?, ?, ?)
-            ON CONFLICT(user_id) DO UPDATE SET avatar = excluded.avatar, updated_at = excluded.updated_at`,
-      args: [params.userId, params.avatar, now],
-    });
-  } else {
-    statements.push({
-      sql: 'DELETE FROM user_avatars WHERE user_id = ?',
-      args: [params.userId],
-    });
+  if (hasAvatarUpdate) {
+    if (params.avatar) {
+      statements.push({
+        sql: `INSERT INTO user_avatars (user_id, avatar, updated_at)
+              VALUES (?, ?, ?)
+              ON CONFLICT(user_id) DO UPDATE SET avatar = excluded.avatar, updated_at = excluded.updated_at`,
+        args: [params.userId, params.avatar, now],
+      });
+    } else {
+      statements.push({
+        sql: 'DELETE FROM user_avatars WHERE user_id = ?',
+        args: [params.userId],
+      });
+    }
   }
 
   if (usernameChanged) {
@@ -805,13 +808,18 @@ export async function updateUserProfile(params: {
     });
   }
 
-  await getDbClient().batch(statements, 'write');
+  if (statements.length > 0) {
+    await getDbClient().batch(statements, 'write');
+  }
 
-  setAvatarCache(params.userId, {
-    avatar: params.avatar,
-    updatedAt: params.avatar ? now : 0,
-    etag: makeAvatarEtag(params.avatar, params.avatar ? now : 0),
-  });
+  if (hasAvatarUpdate) {
+    const nextAvatar = params.avatar ?? null;
+    setAvatarCache(params.userId, {
+      avatar: nextAvatar,
+      updatedAt: nextAvatar ? now : 0,
+      etag: makeAvatarEtag(nextAvatar, nextAvatar ? now : 0),
+    });
+  }
 
   if (usernameChanged) {
     invalidateLeaderboardCache();

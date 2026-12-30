@@ -50,6 +50,246 @@ import {
 const VALID_CLASS_FILTERS = new Set(CAR_CLASSES.map((c) => `class:${c.id}`));
 const VALID_MODE_FILTERS = new Set(['all', 'classic', 'blitz', 'endless', 'hardcore', 'multiplayer']);
 
+type VerifiedRunTokenPayload = Extract<ReturnType<typeof verifyRunToken>, { ok: true }>['payload'];
+
+type RunValidationFailure = {
+  ok: false;
+  status: number;
+  code: ApiErrorCode;
+  error: string;
+  extra?: Record<string, unknown>;
+};
+
+type RunValidationSuccess = {
+  ok: true;
+  data: {
+    carSpec: string;
+    gameMode: SoloGameMode;
+    isMultiplayer: boolean;
+    cleanScore: number;
+    cleanDistanceKm: number;
+    cleanSector: number;
+    cleanPeakSpeedKmh: number;
+    cleanNearMisses: number;
+    cleanTakedowns: number;
+    cleanBossesDefeated: number;
+    tokenPayload: VerifiedRunTokenPayload;
+    elapsedMs: number;
+    authoritativeUpgrades: ReturnType<typeof sanitizeUpgrades>;
+    payloadHash: string;
+  };
+};
+
+async function validateAndVerifyRunSubmission(
+  req: AuthenticatedRequest,
+  dbUser: NonNullable<AuthenticatedRequest['dbUser']>,
+  expectedIsMultiplayer: boolean,
+  options: { requireSectorAndSpeed?: boolean; context: 'settle' | 'leaderboard' }
+): Promise<RunValidationFailure | RunValidationSuccess> {
+  const isLeaderboard = options.context === 'leaderboard';
+  const score = Number(req.body?.score);
+  const distanceKm = Number(req.body?.distanceKm);
+  const nearMisses = Number(req.body?.nearMisses);
+  const takedowns = Number(req.body?.takedowns);
+  const bossesDefeated = Number(req.body?.bossesDefeated ?? 0);
+  const sectorRaw = options.requireSectorAndSpeed ? req.body?.sector : (req.body?.sector ?? 1);
+  const peakSpeedRaw = options.requireSectorAndSpeed
+    ? req.body?.peakSpeedKmh
+    : (req.body?.peakSpeedKmh ?? 0);
+  const sector = Number(sectorRaw);
+  const peakSpeedKmh = Number(peakSpeedRaw);
+
+  let invalidField: string | null = null;
+  if (!Number.isFinite(score) || score < 0 || score > 50_000_000) invalidField = 'score';
+  else if (!Number.isFinite(distanceKm) || distanceKm < 0 || distanceKm > 5000)
+    invalidField = 'distance';
+  else if (!Number.isFinite(sector) || sector < 1 || sector > 1000) invalidField = 'sector';
+  else if (!Number.isFinite(peakSpeedKmh) || peakSpeedKmh < 0 || peakSpeedKmh > 2000)
+    invalidField = 'peak speed';
+  else if (!Number.isFinite(nearMisses) || nearMisses < 0 || nearMisses > 100_000)
+    invalidField = 'near misses';
+  else if (!Number.isFinite(takedowns) || takedowns < 0 || takedowns > 100_000)
+    invalidField = 'takedowns';
+  else if (!Number.isFinite(bossesDefeated) || bossesDefeated < 0 || bossesDefeated > 2000)
+    invalidField = 'bosses';
+
+  if (invalidField) {
+    return {
+      ok: false,
+      status: 400,
+      code: 'TELEMETRY_BOUNDS',
+      error: isLeaderboard
+        ? `Invalid score submission payload (${invalidField}).`
+        : 'Invalid run telemetry.',
+      extra: { invalidField },
+    };
+  }
+
+  const carSpec = typeof req.body?.carSpec === 'string' ? req.body.carSpec : '';
+  if (!VALID_CAR_IDS.has(carSpec)) {
+    return {
+      ok: false,
+      status: 400,
+      code: 'CAR_MISMATCH',
+      error: isLeaderboard ? 'Invalid car specification.' : 'Invalid vehicle specification.',
+    };
+  }
+
+  const rawGameMode = typeof req.body?.gameMode === 'string' ? req.body.gameMode : 'classic';
+  const gameMode: SoloGameMode = VALID_GAME_MODES.has(rawGameMode as SoloGameMode)
+    ? (rawGameMode as SoloGameMode)
+    : 'classic';
+
+  const cleanScore = Math.floor(score);
+  const cleanDistanceKm = Number(distanceKm.toFixed(2));
+  const cleanSector = Math.floor(sector);
+  const cleanPeakSpeedKmh = Math.floor(peakSpeedKmh);
+  const cleanNearMisses = Math.floor(nearMisses);
+  const cleanTakedowns = Math.floor(takedowns);
+  const cleanBossesDefeated = Math.floor(bossesDefeated);
+
+  const tokenCheck = verifyRunToken(req.body?.runToken, dbUser.id);
+  if (tokenCheck.ok === false) {
+    return { ok: false, status: 403, code: tokenCheck.code, error: tokenCheck.error };
+  }
+  if (tokenCheck.payload.car !== carSpec || tokenCheck.payload.mp !== expectedIsMultiplayer) {
+    return {
+      ok: false,
+      status: 403,
+      code: 'CAR_MISMATCH',
+      error: isLeaderboard
+        ? 'Score submission does not match the started run.'
+        : 'Run telemetry does not match the started run.',
+    };
+  }
+  if (tokenCheck.payload.mode !== gameMode) {
+    return {
+      ok: false,
+      status: 403,
+      code: 'MODE_MISMATCH',
+      error: isLeaderboard
+        ? 'Score game mode does not match the started run.'
+        : 'Run game mode does not match the started run.',
+    };
+  }
+
+  if (!tokenCheck.payload.mp && !(await isActiveSoloRunNonce(dbUser.id, tokenCheck.payload.nonce))) {
+    return {
+      ok: false,
+      status: 409,
+      code: 'RUN_TOKEN_REPLACED',
+      error: 'Run token has been replaced by a newer run or expired.',
+    };
+  }
+
+  const garage = extractCloudGarage(dbUser);
+  if (!garage.unlockedCars.includes(carSpec)) {
+    return {
+      ok: false,
+      status: 403,
+      code: 'CAR_LOCKED',
+      error: 'Vehicle is not unlocked on this account.',
+    };
+  }
+  const authoritativeUpgrades = sanitizeUpgrades(garage.upgrades[carSpec] ?? DEFAULT_CAR_UPGRADES);
+
+  if (!upgradesMatchTuple(authoritativeUpgrades, tokenCheck.payload.up)) {
+    return {
+      ok: false,
+      status: 409,
+      code: 'UPGRADES_MISMATCH',
+      error: isLeaderboard
+        ? 'Vehicle upgrades changed after race start, so this run cannot be ranked.'
+        : 'Vehicle upgrades changed after race start, so this run cannot be settled.',
+      extra: { carSpec, tokenUpgrades: tokenCheck.payload.up, currentUpgrades: authoritativeUpgrades },
+    };
+  }
+
+  if (tokenCheck.payload.mp) {
+    const mpCheck = await verifyMultiplayerRun({
+      userId: dbUser.id,
+      roomCode: tokenCheck.payload.room,
+      matchId: tokenCheck.payload.matchId,
+      carSpec,
+      gameMode,
+      startedAt: tokenCheck.payload.iat,
+      score: cleanScore,
+      distanceKm: cleanDistanceKm,
+      sector: cleanSector,
+      peakSpeedKmh: cleanPeakSpeedKmh,
+      nearMisses: cleanNearMisses,
+      takedowns: cleanTakedowns,
+    });
+    if (mpCheck.ok === false) {
+      return { ok: false, status: 403, code: 'MULTIPLAYER_UNVERIFIED', error: mpCheck.error };
+    }
+  }
+
+  const metricsCheck = validateRunMetrics({
+    carSpec,
+    upgrades: authoritativeUpgrades,
+    gameMode,
+    isMultiplayer: tokenCheck.payload.mp,
+    elapsedMs: tokenCheck.elapsedMs,
+    score: cleanScore,
+    distanceKm: cleanDistanceKm,
+    sector: cleanSector,
+    peakSpeedKmh: cleanPeakSpeedKmh,
+    nearMisses: cleanNearMisses,
+    takedowns: cleanTakedowns,
+    bossesDefeated: cleanBossesDefeated,
+  });
+  if (metricsCheck.ok === false) {
+    return {
+      ok: false,
+      status: 400,
+      code: metricsCheck.code,
+      error: metricsCheck.error,
+      extra: isLeaderboard
+        ? undefined
+        : {
+            score: cleanScore,
+            distanceKm: cleanDistanceKm,
+            sector: cleanSector,
+            elapsedMs: tokenCheck.elapsedMs,
+          },
+    };
+  }
+
+  const payloadHash = hashRunMetrics({
+    carSpec,
+    gameMode,
+    isMultiplayer: tokenCheck.payload.mp,
+    score: cleanScore,
+    distanceKm: cleanDistanceKm,
+    sector: cleanSector,
+    peakSpeedKmh: cleanPeakSpeedKmh,
+    nearMisses: cleanNearMisses,
+    takedowns: cleanTakedowns,
+    bossesDefeated: cleanBossesDefeated,
+  });
+
+  return {
+    ok: true,
+    data: {
+      carSpec,
+      gameMode,
+      isMultiplayer: tokenCheck.payload.mp,
+      cleanScore,
+      cleanDistanceKm,
+      cleanSector,
+      cleanPeakSpeedKmh,
+      cleanNearMisses,
+      cleanTakedowns,
+      cleanBossesDefeated,
+      tokenPayload: tokenCheck.payload,
+      elapsedMs: tokenCheck.elapsedMs,
+      authoritativeUpgrades,
+      payloadHash,
+    },
+  };
+}
+
 export function createRunsRouter(): Router {
   const router = Router();
 
@@ -131,156 +371,35 @@ export function createRunsRouter(): Router {
           return;
         }
 
-        const score = Number(req.body?.score);
-        const distanceKm = Number(req.body?.distanceKm);
-        const nearMisses = Number(req.body?.nearMisses);
-        const takedowns = Number(req.body?.takedowns);
-        const bossesDefeated = Number(req.body?.bossesDefeated ?? 0);
         const isMultiplayer = Boolean(req.body?.isMultiplayer);
-
-        if (
-          !Number.isFinite(score) ||
-          score < 0 ||
-          score > 50_000_000 ||
-          !Number.isFinite(distanceKm) ||
-          distanceKm < 0 ||
-          distanceKm > 5000 ||
-          !Number.isFinite(nearMisses) ||
-          nearMisses < 0 ||
-          nearMisses > 100_000 ||
-          !Number.isFinite(takedowns) ||
-          takedowns < 0 ||
-          takedowns > 100_000 ||
-          !Number.isFinite(bossesDefeated) ||
-          bossesDefeated < 0 ||
-          bossesDefeated > 2000
-        ) {
-          reject(400, 'TELEMETRY_BOUNDS', 'Invalid run telemetry.');
-          return;
-        }
-
-        const carSpec = typeof req.body?.carSpec === 'string' ? req.body.carSpec : '';
-        if (!VALID_CAR_IDS.has(carSpec)) {
-          reject(400, 'CAR_MISMATCH', 'Invalid vehicle specification.');
-          return;
-        }
-        const rawGameMode = typeof req.body?.gameMode === 'string' ? req.body.gameMode : 'classic';
-        const gameMode: SoloGameMode = VALID_GAME_MODES.has(rawGameMode as SoloGameMode)
-          ? (rawGameMode as SoloGameMode)
-          : 'classic';
-        const rawSector = Number(req.body?.sector ?? 1);
-        const rawPeakSpeed = Number(req.body?.peakSpeedKmh ?? 0);
-        const cleanScore = Math.floor(score);
-        const cleanDistanceKm = Number(distanceKm.toFixed(2));
-        const cleanSector = Number.isFinite(rawSector)
-          ? Math.max(1, Math.min(1000, Math.floor(rawSector)))
-          : 1;
-        const cleanPeakSpeedKmh = Number.isFinite(rawPeakSpeed)
-          ? Math.max(0, Math.min(2000, Math.floor(rawPeakSpeed)))
-          : 0;
-        const cleanNearMisses = Math.floor(nearMisses);
-        const cleanTakedowns = Math.floor(takedowns);
-        const cleanBossesDefeated = Math.floor(bossesDefeated);
-
-        const tokenCheck = verifyRunToken(req.body?.runToken, dbUser.id);
-        if (tokenCheck.ok === false) {
-          reject(403, tokenCheck.code, tokenCheck.error);
-          return;
-        }
-        if (tokenCheck.payload.car !== carSpec || tokenCheck.payload.mp !== isMultiplayer) {
-          reject(403, 'CAR_MISMATCH', 'Run telemetry does not match the started run.');
-          return;
-        }
-        if (tokenCheck.payload.mode !== gameMode) {
-          reject(403, 'MODE_MISMATCH', 'Run game mode does not match the started run.');
-          return;
-        }
-
-        if (!tokenCheck.payload.mp && !(await isActiveSoloRunNonce(dbUser.id, tokenCheck.payload.nonce))) {
-          reject(409, 'RUN_TOKEN_REPLACED', 'Run token has been replaced by a newer run or expired.');
-          return;
-        }
-
-        const garage = extractCloudGarage(dbUser);
-        if (!garage.unlockedCars.includes(carSpec)) {
-          reject(403, 'CAR_LOCKED', 'Vehicle is not unlocked on this account.');
-          return;
-        }
-        const authoritativeUpgrades = sanitizeUpgrades(garage.upgrades[carSpec] ?? DEFAULT_CAR_UPGRADES);
-
-        if (!upgradesMatchTuple(authoritativeUpgrades, tokenCheck.payload.up)) {
-          reject(
-            409,
-            'UPGRADES_MISMATCH',
-            'Vehicle upgrades changed after race start, so this run cannot be settled.',
-            { carSpec, tokenUpgrades: tokenCheck.payload.up, currentUpgrades: authoritativeUpgrades }
-          );
-          return;
-        }
-
-        if (tokenCheck.payload.mp) {
-          const mpCheck = await verifyMultiplayerRun({
-            userId: dbUser.id,
-            roomCode: tokenCheck.payload.room,
-            matchId: tokenCheck.payload.matchId,
-            carSpec,
-            gameMode,
-            startedAt: tokenCheck.payload.iat,
-            score: cleanScore,
-            distanceKm: cleanDistanceKm,
-            sector: cleanSector,
-            peakSpeedKmh: cleanPeakSpeedKmh,
-            nearMisses: cleanNearMisses,
-            takedowns: cleanTakedowns,
-          });
-          if (mpCheck.ok === false) {
-            reject(403, 'MULTIPLAYER_UNVERIFIED', mpCheck.error);
-            return;
-          }
-        }
-
-        const metricsCheck = validateRunMetrics({
-          carSpec,
-          upgrades: authoritativeUpgrades,
-          gameMode,
-          isMultiplayer: tokenCheck.payload.mp,
-          elapsedMs: tokenCheck.elapsedMs,
-          score: cleanScore,
-          distanceKm: cleanDistanceKm,
-          sector: cleanSector,
-          peakSpeedKmh: cleanPeakSpeedKmh,
-          nearMisses: cleanNearMisses,
-          takedowns: cleanTakedowns,
-          bossesDefeated: cleanBossesDefeated,
+        const verified = await validateAndVerifyRunSubmission(req, dbUser, isMultiplayer, {
+          requireSectorAndSpeed: false,
+          context: 'settle',
         });
-        if (metricsCheck.ok === false) {
-          reject(400, metricsCheck.code, metricsCheck.error, {
-            score: cleanScore,
-            distanceKm: cleanDistanceKm,
-            sector: cleanSector,
-            elapsedMs: tokenCheck.elapsedMs,
-          });
+        if (verified.ok === false) {
+          reject(verified.status, verified.code, verified.error, verified.extra);
           return;
         }
-
-        const payloadHash = hashRunMetrics({
+        const {
           carSpec,
           gameMode,
-          isMultiplayer: tokenCheck.payload.mp,
-          score: cleanScore,
-          distanceKm: cleanDistanceKm,
-          sector: cleanSector,
-          peakSpeedKmh: cleanPeakSpeedKmh,
-          nearMisses: cleanNearMisses,
-          takedowns: cleanTakedowns,
-          bossesDefeated: cleanBossesDefeated,
-        });
+          cleanScore,
+          cleanDistanceKm,
+          cleanSector,
+          cleanPeakSpeedKmh,
+          cleanNearMisses,
+          cleanTakedowns,
+          cleanBossesDefeated,
+          tokenPayload,
+          elapsedMs,
+          payloadHash,
+        } = verified.data;
 
         const nonceCheck = await consumeRunNonce(
-          tokenCheck.payload.nonce,
+          tokenPayload.nonce,
           'settle',
           dbUser.id,
-          tokenCheck.payload.iat + getMaxRunDurationMs(tokenCheck.payload.mode),
+          tokenPayload.iat + getMaxRunDurationMs(tokenPayload.mode),
           payloadHash
         );
         if (nonceCheck.ok === false) {
@@ -296,7 +415,7 @@ export function createRunsRouter(): Router {
           return;
         }
 
-        const serverRunKey = `run_${dbUser.id}_${tokenCheck.payload.nonce}`;
+        const serverRunKey = `run_${dbUser.id}_${tokenPayload.nonce}`;
         const settled = await settleUserRun({
           userId: dbUser.id,
           runKey: serverRunKey,
@@ -309,7 +428,7 @@ export function createRunsRouter(): Router {
           nearMisses: cleanNearMisses,
           takedowns: cleanTakedowns,
           bossesDefeated: cleanBossesDefeated,
-          isMultiplayer: tokenCheck.payload.mp,
+          isMultiplayer: tokenPayload.mp,
         });
 
         if (!settled) {
@@ -318,7 +437,7 @@ export function createRunsRouter(): Router {
         }
 
         recordSettlementOutcome(true);
-        recordRaceDuration(tokenCheck.elapsedMs);
+        recordRaceDuration(elapsedMs);
         res.json(settled);
       } catch (err) {
         const status = (err as { status?: number })?.status;
@@ -396,128 +515,29 @@ export function createRunsRouter(): Router {
           return;
         }
 
-        const carSpec = typeof req.body?.carSpec === 'string' ? req.body.carSpec : '';
-        if (!VALID_CAR_IDS.has(carSpec)) {
-          reject(400, 'CAR_MISMATCH', 'Invalid car specification.');
-          return;
-        }
-
-        const score = Number(req.body?.score);
-        const distanceKm = Number(req.body?.distanceKm);
-        const sector = Number(req.body?.sector);
-        const peakSpeedKmh = Number(req.body?.peakSpeedKmh);
-        const nearMisses = Number(req.body?.nearMisses);
-        const takedowns = Number(req.body?.takedowns);
-        const bossesDefeated = Number(req.body?.bossesDefeated ?? 0);
         const mode = req.body?.mode === 'multiplayer' ? 'multiplayer' : 'solo';
-        const rawGameMode = typeof req.body?.gameMode === 'string' ? req.body.gameMode : 'classic';
-        const gameMode: SoloGameMode = VALID_GAME_MODES.has(rawGameMode as SoloGameMode)
-          ? (rawGameMode as SoloGameMode)
-          : 'classic';
-
-        let invalidField: string | null = null;
-        if (!Number.isFinite(score) || score < 0 || score > 50_000_000) invalidField = 'score';
-        else if (!Number.isFinite(distanceKm) || distanceKm < 0 || distanceKm > 5000)
-          invalidField = 'distance';
-        else if (!Number.isFinite(sector) || sector < 1 || sector > 1000) invalidField = 'sector';
-        else if (!Number.isFinite(peakSpeedKmh) || peakSpeedKmh < 0 || peakSpeedKmh > 2000)
-          invalidField = 'peak speed';
-        else if (!Number.isFinite(nearMisses) || nearMisses < 0 || nearMisses > 100_000)
-          invalidField = 'near misses';
-        else if (!Number.isFinite(takedowns) || takedowns < 0 || takedowns > 100_000)
-          invalidField = 'takedowns';
-        else if (!Number.isFinite(bossesDefeated) || bossesDefeated < 0 || bossesDefeated > 2000)
-          invalidField = 'bosses';
-
-        if (invalidField) {
-          reject(400, 'TELEMETRY_BOUNDS', `Invalid score submission payload (${invalidField}).`);
-          return;
-        }
-
-        const cleanScore = Math.floor(score);
-        const cleanDistanceKm = Number(distanceKm.toFixed(2));
-        const cleanSector = Math.floor(sector);
-        const cleanPeakSpeedKmh = Math.floor(peakSpeedKmh);
-        const cleanNearMisses = Math.floor(nearMisses);
-        const cleanTakedowns = Math.floor(takedowns);
-        const cleanBossesDefeated = Math.floor(bossesDefeated);
-
-        const tokenCheck = verifyRunToken(req.body?.runToken, dbUser.id);
-        if (tokenCheck.ok === false) {
-          reject(403, tokenCheck.code, tokenCheck.error);
-          return;
-        }
-        const expectedMode = tokenCheck.payload.mp ? 'multiplayer' : 'solo';
-        if (tokenCheck.payload.car !== carSpec || mode !== expectedMode) {
-          reject(403, 'CAR_MISMATCH', 'Score submission does not match the started run.');
-          return;
-        }
-        if (tokenCheck.payload.mode !== gameMode) {
-          reject(403, 'MODE_MISMATCH', 'Score game mode does not match the started run.');
-          return;
-        }
-
-        if (!tokenCheck.payload.mp && !(await isActiveSoloRunNonce(dbUser.id, tokenCheck.payload.nonce))) {
-          reject(409, 'RUN_TOKEN_REPLACED', 'Run token has been replaced by a newer run or expired.');
-          return;
-        }
-
-        const garage = extractCloudGarage(dbUser);
-        if (!garage.unlockedCars.includes(carSpec)) {
-          reject(403, 'CAR_LOCKED', 'Vehicle is not unlocked on this account.');
-          return;
-        }
-        const authoritativeUpgrades = sanitizeUpgrades(garage.upgrades[carSpec] ?? DEFAULT_CAR_UPGRADES);
-
-        if (!upgradesMatchTuple(authoritativeUpgrades, tokenCheck.payload.up)) {
-          reject(
-            409,
-            'UPGRADES_MISMATCH',
-            'Vehicle upgrades changed after race start, so this run cannot be ranked.',
-            { carSpec, tokenUpgrades: tokenCheck.payload.up, currentUpgrades: authoritativeUpgrades }
-          );
-          return;
-        }
-
-        if (tokenCheck.payload.mp) {
-          const mpCheck = await verifyMultiplayerRun({
-            userId: dbUser.id,
-            roomCode: tokenCheck.payload.room,
-            matchId: tokenCheck.payload.matchId,
-            carSpec,
-            gameMode,
-            startedAt: tokenCheck.payload.iat,
-            score: cleanScore,
-            distanceKm: cleanDistanceKm,
-            sector: cleanSector,
-            peakSpeedKmh: cleanPeakSpeedKmh,
-            nearMisses: cleanNearMisses,
-            takedowns: cleanTakedowns,
-          });
-          if (mpCheck.ok === false) {
-            reject(403, 'MULTIPLAYER_UNVERIFIED', mpCheck.error);
-            return;
-          }
-        }
-
-        const metricsCheck = validateRunMetrics({
-          carSpec,
-          upgrades: authoritativeUpgrades,
-          gameMode,
-          isMultiplayer: tokenCheck.payload.mp,
-          elapsedMs: tokenCheck.elapsedMs,
-          score: cleanScore,
-          distanceKm: cleanDistanceKm,
-          sector: cleanSector,
-          peakSpeedKmh: cleanPeakSpeedKmh,
-          nearMisses: cleanNearMisses,
-          takedowns: cleanTakedowns,
-          bossesDefeated: cleanBossesDefeated,
+        const verified = await validateAndVerifyRunSubmission(req, dbUser, mode === 'multiplayer', {
+          requireSectorAndSpeed: true,
+          context: 'leaderboard',
         });
-        if (metricsCheck.ok === false) {
-          reject(400, metricsCheck.code, metricsCheck.error);
+        if (verified.ok === false) {
+          reject(verified.status, verified.code, verified.error, verified.extra);
           return;
         }
+        const {
+          carSpec,
+          gameMode,
+          cleanScore,
+          cleanDistanceKm,
+          cleanSector,
+          cleanPeakSpeedKmh,
+          cleanNearMisses,
+          cleanTakedowns,
+          tokenPayload,
+          elapsedMs,
+          authoritativeUpgrades,
+          payloadHash,
+        } = verified.data;
 
         let ghostSamples: GhostSample[] | undefined;
         if (Array.isArray(req.body?.ghostSamples)) {
@@ -537,7 +557,7 @@ export function createRunsRouter(): Router {
             carSpec,
             upgrades: authoritativeUpgrades,
             gameMode,
-            elapsedMs: tokenCheck.elapsedMs,
+            elapsedMs,
             distanceKm: cleanDistanceKm,
             sector: cleanSector,
           });
@@ -547,24 +567,11 @@ export function createRunsRouter(): Router {
           }
         }
 
-        const payloadHash = hashRunMetrics({
-          carSpec,
-          gameMode,
-          isMultiplayer: tokenCheck.payload.mp,
-          score: cleanScore,
-          distanceKm: cleanDistanceKm,
-          sector: cleanSector,
-          peakSpeedKmh: cleanPeakSpeedKmh,
-          nearMisses: cleanNearMisses,
-          takedowns: cleanTakedowns,
-          bossesDefeated: cleanBossesDefeated,
-        });
-
         const nonceCheck = await consumeRunNonce(
-          tokenCheck.payload.nonce,
+          tokenPayload.nonce,
           'leaderboard',
           dbUser.id,
-          tokenCheck.payload.iat + getMaxRunDurationMs(tokenCheck.payload.mode),
+          tokenPayload.iat + getMaxRunDurationMs(tokenPayload.mode),
           payloadHash
         );
         if (nonceCheck.ok === false) {

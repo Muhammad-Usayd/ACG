@@ -25,16 +25,25 @@ export function encodeRespCommand(args: string[]): Buffer {
 
 export type RespValue = string | number | null | RespValue[];
 
+export interface ParsedRespFrame {
+  value: RespValue;
+  isError: boolean;
+}
+
 export class RespStreamParser {
   private buf: Buffer = Buffer.alloc(0);
 
   push(chunk: Buffer): RespValue[] {
+    return this.pushFrames(chunk).map((frame) => frame.value);
+  }
+
+  pushFrames(chunk: Buffer): ParsedRespFrame[] {
     this.buf = this.buf.length === 0 ? chunk : Buffer.concat([this.buf, chunk]);
-    const results: RespValue[] = [];
+    const results: ParsedRespFrame[] = [];
     while (this.buf.length > 0) {
       const parsed = this.tryParseAt(0);
       if (!parsed) break;
-      results.push(parsed.value);
+      results.push({ value: parsed.value, isError: parsed.isError });
       this.buf = this.buf.subarray(parsed.nextOffset);
     }
     return results;
@@ -44,7 +53,9 @@ export class RespStreamParser {
     return this.buf.indexOf('\r\n', start, 'utf8');
   }
 
-  private tryParseAt(offset: number): { value: RespValue; nextOffset: number } | null {
+  private tryParseAt(
+    offset: number
+  ): { value: RespValue; isError: boolean; nextOffset: number } | null {
     if (offset >= this.buf.length) return null;
     const prefix = String.fromCharCode(this.buf[offset]);
 
@@ -53,9 +64,9 @@ export class RespStreamParser {
       if (end === -1) return null;
       const line = this.buf.subarray(offset + 1, end).toString('utf8');
       if (prefix === ':') {
-        return { value: Number(line), nextOffset: end + 2 };
+        return { value: Number(line), isError: false, nextOffset: end + 2 };
       }
-      return { value: line, nextOffset: end + 2 };
+      return { value: line, isError: prefix === '-', nextOffset: end + 2 };
     }
 
     if (prefix === '$') {
@@ -63,13 +74,14 @@ export class RespStreamParser {
       if (end === -1) return null;
       const len = Number(this.buf.subarray(offset + 1, end).toString('utf8'));
       if (len < 0) {
-        return { value: null, nextOffset: end + 2 };
+        return { value: null, isError: false, nextOffset: end + 2 };
       }
       const dataStart = end + 2;
       const dataEnd = dataStart + len;
       if (this.buf.length < dataEnd + 2) return null;
       return {
         value: this.buf.subarray(dataStart, dataEnd).toString('utf8'),
+        isError: false,
         nextOffset: dataEnd + 2,
       };
     }
@@ -79,7 +91,7 @@ export class RespStreamParser {
       if (end === -1) return null;
       const count = Number(this.buf.subarray(offset + 1, end).toString('utf8'));
       if (count < 0) {
-        return { value: null, nextOffset: end + 2 };
+        return { value: null, isError: false, nextOffset: end + 2 };
       }
       let cursor = end + 2;
       const items: RespValue[] = [];
@@ -89,7 +101,7 @@ export class RespStreamParser {
         items.push(item.value);
         cursor = item.nextOffset;
       }
-      return { value: items, nextOffset: cursor };
+      return { value: items, isError: false, nextOffset: cursor };
     }
 
     // Inline fallback
@@ -97,6 +109,7 @@ export class RespStreamParser {
     if (end === -1) return null;
     return {
       value: this.buf.subarray(offset, end).toString('utf8'),
+      isError: false,
       nextOffset: end + 2,
     };
   }
@@ -138,11 +151,16 @@ function parseRedisUrl(rawUrl: string): ParsedRedisConfig | null {
   }
 }
 
+const MAX_PUB_QUEUE_SIZE = 256;
+
 class RedisRoomBus implements RoomBus {
   readonly isDistributed = true;
   private config: ParsedRedisConfig;
   private pubSock: net.Socket | tls.TLSSocket | null = null;
   private subSock: net.Socket | tls.TLSSocket | null = null;
+  private pubReady = false;
+  private subReady = false;
+  private pubQueue: Buffer[] = [];
   private listeners = new Map<string, Set<RoomBusHandler>>();
   private closed = false;
   private pubReconnectTimer: ReturnType<typeof setTimeout> | null = null;
@@ -168,31 +186,88 @@ class RedisRoomBus implements RoomBus {
     });
   }
 
-  private sendHandshake(sock: net.Socket | tls.TLSSocket, includeSelect: boolean): void {
-    if (this.config.password) {
-      if (this.config.username) {
-        sock.write(encodeRespCommand(['AUTH', this.config.username, this.config.password]));
-      } else {
-        sock.write(encodeRespCommand(['AUTH', this.config.password]));
-      }
+  private sendAuth(sock: net.Socket | tls.TLSSocket): void {
+    if (!this.config.password) return;
+    if (this.config.username) {
+      sock.write(encodeRespCommand(['AUTH', this.config.username, this.config.password]));
+    } else {
+      sock.write(encodeRespCommand(['AUTH', this.config.password]));
     }
-    if (includeSelect && this.config.dbIndex > 0) {
-      sock.write(encodeRespCommand(['SELECT', String(this.config.dbIndex)]));
+  }
+
+  private enqueuePubFrame(frame: Buffer): void {
+    if (this.pubQueue.length >= MAX_PUB_QUEUE_SIZE) {
+      this.pubQueue.shift();
+    }
+    this.pubQueue.push(frame);
+  }
+
+  private flushPubQueue(): void {
+    if (!this.pubReady || !this.pubSock || this.pubSock.destroyed) return;
+    while (this.pubQueue.length > 0 && !this.pubSock.destroyed) {
+      const next = this.pubQueue.shift();
+      if (next) {
+        this.pubSock.write(next);
+      }
     }
   }
 
   private connectPub(): void {
     if (this.closed) return;
+    this.pubReady = false;
     const sock = this.openSocket();
     const parser = new RespStreamParser();
     this.pubSock = sock;
+    let stage: 'auth' | 'select' | 'ready' = 'auth';
+
+    const markReady = () => {
+      if (this.pubSock !== sock || this.closed || sock.destroyed) return;
+      stage = 'ready';
+      this.pubReady = true;
+      this.flushPubQueue();
+    };
 
     const readyEvent = this.config.useTls ? 'secureConnect' : 'connect';
     sock.on(readyEvent, () => {
-      this.sendHandshake(sock, true);
+      if (this.config.password) {
+        stage = 'auth';
+        this.sendAuth(sock);
+      } else if (this.config.dbIndex > 0) {
+        stage = 'select';
+        sock.write(encodeRespCommand(['SELECT', String(this.config.dbIndex)]));
+      } else {
+        markReady();
+      }
     });
     sock.on('data', (chunk: Buffer) => {
-      parser.push(chunk);
+      for (const frame of parser.pushFrames(chunk)) {
+        if (stage === 'auth') {
+          if (frame.isError || frame.value !== 'OK') {
+            if (!this.closed) {
+              console.warn('Redis publish AUTH failed:', String(frame.value ?? 'unknown error'));
+            }
+            sock.destroy();
+            return;
+          }
+          if (this.config.dbIndex > 0) {
+            stage = 'select';
+            sock.write(encodeRespCommand(['SELECT', String(this.config.dbIndex)]));
+          } else {
+            markReady();
+          }
+          continue;
+        }
+        if (stage === 'select') {
+          if (frame.isError || frame.value !== 'OK') {
+            if (!this.closed) {
+              console.warn('Redis publish SELECT failed:', String(frame.value ?? 'unknown error'));
+            }
+            sock.destroy();
+            return;
+          }
+          markReady();
+        }
+      }
     });
     sock.on('error', (err) => {
       if (!this.closed) {
@@ -200,7 +275,10 @@ class RedisRoomBus implements RoomBus {
       }
     });
     sock.on('close', () => {
-      if (this.pubSock === sock) this.pubSock = null;
+      if (this.pubSock === sock) {
+        this.pubSock = null;
+        this.pubReady = false;
+      }
       if (!this.closed && !this.pubReconnectTimer) {
         this.pubReconnectTimer = setTimeout(() => {
           this.pubReconnectTimer = null;
@@ -213,20 +291,44 @@ class RedisRoomBus implements RoomBus {
 
   private connectSub(): void {
     if (this.closed) return;
+    this.subReady = false;
     const sock = this.openSocket();
     const parser = new RespStreamParser();
     this.subSock = sock;
+    let awaitingAuth = Boolean(this.config.password);
 
-    const readyEvent = this.config.useTls ? 'secureConnect' : 'connect';
-    sock.on(readyEvent, () => {
-      this.sendHandshake(sock, false);
+    const activateSubscriptions = () => {
+      if (this.subSock !== sock || this.closed || sock.destroyed) return;
+      this.subReady = true;
       const channels = Array.from(this.listeners.keys());
       if (channels.length > 0) {
         sock.write(encodeRespCommand(['SUBSCRIBE', ...channels]));
       }
+    };
+
+    const readyEvent = this.config.useTls ? 'secureConnect' : 'connect';
+    sock.on(readyEvent, () => {
+      if (awaitingAuth) {
+        this.sendAuth(sock);
+      } else {
+        activateSubscriptions();
+      }
     });
     sock.on('data', (chunk: Buffer) => {
-      for (const frame of parser.push(chunk)) {
+      for (const parsed of parser.pushFrames(chunk)) {
+        if (awaitingAuth) {
+          if (parsed.isError || parsed.value !== 'OK') {
+            if (!this.closed) {
+              console.warn('Redis subscribe AUTH failed:', String(parsed.value ?? 'unknown error'));
+            }
+            sock.destroy();
+            return;
+          }
+          awaitingAuth = false;
+          activateSubscriptions();
+          continue;
+        }
+        const frame = parsed.value;
         if (!Array.isArray(frame) || frame.length < 3) continue;
         if (frame[0] === 'message' && typeof frame[1] === 'string' && typeof frame[2] === 'string') {
           const handlers = this.listeners.get(frame[1]);
@@ -247,7 +349,10 @@ class RedisRoomBus implements RoomBus {
       }
     });
     sock.on('close', () => {
-      if (this.subSock === sock) this.subSock = null;
+      if (this.subSock === sock) {
+        this.subSock = null;
+        this.subReady = false;
+      }
       if (!this.closed && !this.subReconnectTimer) {
         this.subReconnectTimer = setTimeout(() => {
           this.subReconnectTimer = null;
@@ -266,7 +371,7 @@ class RedisRoomBus implements RoomBus {
       this.listeners.set(channel, set);
     }
     set.add(handler);
-    if (isNew && this.subSock && !this.subSock.destroyed) {
+    if (isNew && this.subReady && this.subSock && !this.subSock.destroyed) {
       this.subSock.write(encodeRespCommand(['SUBSCRIBE', channel]));
     }
   }
@@ -274,18 +379,29 @@ class RedisRoomBus implements RoomBus {
   async unsubscribe(channel: string): Promise<void> {
     if (!this.listeners.has(channel)) return;
     this.listeners.delete(channel);
-    if (this.subSock && !this.subSock.destroyed) {
+    if (this.subReady && this.subSock && !this.subSock.destroyed) {
       this.subSock.write(encodeRespCommand(['UNSUBSCRIBE', channel]));
     }
   }
 
   async publish(channel: string, message: string): Promise<void> {
-    if (this.closed || !this.pubSock || this.pubSock.destroyed) return;
-    this.pubSock.write(encodeRespCommand(['PUBLISH', channel, message]));
+    if (this.closed) return;
+    const encoded = encodeRespCommand(['PUBLISH', channel, message]);
+    if (!this.pubReady || !this.pubSock || this.pubSock.destroyed) {
+      this.enqueuePubFrame(encoded);
+      if ((!this.pubSock || this.pubSock.destroyed) && !this.pubReconnectTimer) {
+        this.connectPub();
+      }
+      return;
+    }
+    this.pubSock.write(encoded);
   }
 
   async close(): Promise<void> {
     this.closed = true;
+    this.pubReady = false;
+    this.subReady = false;
+    this.pubQueue = [];
     if (this.pubReconnectTimer) {
       clearTimeout(this.pubReconnectTimer);
       this.pubReconnectTimer = null;

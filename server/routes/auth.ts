@@ -308,12 +308,16 @@ export function createAuthRouter(): Router {
         return;
       }
 
-      const rawAvatar = req.body?.avatar;
-      if (!isValidAvatarWithStructure(rawAvatar)) {
-        res.status(400).json({ error: 'Invalid profile picture format or dimensions.' });
-        return;
+      const hasAvatarField = Object.prototype.hasOwnProperty.call(req.body ?? {}, 'avatar');
+      let avatar: string | null | undefined = undefined;
+      if (hasAvatarField) {
+        const rawAvatar = req.body?.avatar;
+        if (!isValidAvatarWithStructure(rawAvatar)) {
+          res.status(400).json({ error: 'Invalid profile picture format or dimensions.' });
+          return;
+        }
+        avatar = typeof rawAvatar === 'string' && rawAvatar.length > 0 ? rawAvatar : null;
       }
-      const avatar = typeof rawAvatar === 'string' && rawAvatar.length > 0 ? rawAvatar : null;
 
       const usernameLower = uCheck.username.toLowerCase();
       if (usernameLower !== dbUser.username_lower) {

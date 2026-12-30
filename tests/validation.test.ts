@@ -2,9 +2,11 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   signRunToken,
   verifyRunToken,
+  validatePassword,
   validateRunMetrics,
   validateGhostReplayConsistency,
 } from '../server/auth.ts';
+import { getPasswordStrength } from '../src/components/PasswordInputWithStrength.tsx';
 import {
   DEFAULT_CAR_UPGRADES,
   MAX_GHOST_SAMPLES,
@@ -326,5 +328,25 @@ describe('Run token & validation logic', () => {
       expect(getHardcoreAwareMaxArmor(baseMax, 'blitz')).toBe(baseMax);
       expect(getHardcoreAwareMaxArmor(baseMax, 'endless')).toBe(baseMax);
     }
+  });
+
+  it('validatePassword enforces 8–72 char policy and rejects common 8-char weak passwords', () => {
+    const shortRes = validatePassword('Abc1234', 'set');
+    expect(shortRes.ok).toBe(false);
+    if (!shortRes.ok) {
+      expect(shortRes.error).toBe('Password must be between 8 and 72 characters.');
+    }
+
+    expect(validatePassword('Abcdef1!', 'set').ok).toBe(true);
+    expect(validatePassword('12345678', 'set').ok).toBe(false);
+    expect(validatePassword('password', 'set').ok).toBe(false);
+    expect(validatePassword('redline1', 'set').ok).toBe(false);
+    expect(validatePassword('aaaaaaaa', 'set').ok).toBe(false);
+    expect(validatePassword('123456', 'login').ok).toBe(true);
+
+    expect(getPasswordStrength('aaaaaaaa').score).toBe(1);
+    expect(getPasswordStrength('abcdefgh').label).toBe('Weak');
+    expect(getPasswordStrength('Abcdef12').label).toBe('Good');
+    expect(getPasswordStrength('Abcdef123456!').label).toBe('Strong');
   });
 });

@@ -1,5 +1,5 @@
 import React, { useRef, useState } from 'react';
-import { X, UserCheck, UserPlus, Eye, EyeOff, Upload, Trash2 } from 'lucide-react';
+import { X, UserCheck, UserPlus, Upload, Trash2 } from 'lucide-react';
 import { API_URL, apiFetch, readJsonResponse } from '../api';
 import {
   AVATAR_PRESETS,
@@ -7,6 +7,7 @@ import {
   resolveAvatarSrc,
 } from '../game/avatars';
 import { AuthUser, CloudGarageState } from '../game/types';
+import { PasswordInputWithStrength } from './PasswordInputWithStrength';
 
 interface AuthModalProps {
   initialMode?: 'login' | 'register';
@@ -14,21 +15,6 @@ interface AuthModalProps {
   guestGarage?: CloudGarageState;
   onClose: () => void;
   onAuthenticated: (token: string, user: AuthUser) => void;
-}
-
-function getPasswordStrength(pw: string): { label: string; score: number; color: string } {
-  if (!pw) return { label: '', score: 0, color: 'bg-white/10' };
-  let score = 0;
-  if (pw.length >= 10) score += 1;
-  if (pw.length >= 14) score += 1;
-  if (/[a-z]/.test(pw) && /[A-Z]/.test(pw)) score += 1;
-  if (/\d/.test(pw) || /[^a-zA-Z0-9]/.test(pw)) score += 1;
-  if (/^(.)\1+$/.test(pw)) score = 0;
-
-  if (score <= 1) return { label: 'Weak', score: 1, color: 'bg-[#ef4444]' };
-  if (score === 2) return { label: 'Fair', score: 2, color: 'bg-[#f59e0b]' };
-  if (score === 3) return { label: 'Good', score: 3, color: 'bg-[#38bdf8]' };
-  return { label: 'Strong', score: 4, color: 'bg-[#10b981]' };
 }
 
 export const AuthModal: React.FC<AuthModalProps> = ({
@@ -42,8 +28,6 @@ export const AuthModal: React.FC<AuthModalProps> = ({
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
-  const [showPassword, setShowPassword] = useState(false);
-  const [showConfirmPassword, setShowConfirmPassword] = useState(false);
   const [selectedAvatar, setSelectedAvatar] = useState<string | null>(null);
   const [avatarError, setAvatarError] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -51,7 +35,6 @@ export const AuthModal: React.FC<AuthModalProps> = ({
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   const previewAvatarSrc = resolveAvatarSrc(selectedAvatar, API_URL);
-  const strength = getPasswordStrength(password);
 
   const handleFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -77,8 +60,8 @@ export const AuthModal: React.FC<AuthModalProps> = ({
     }
 
     if (mode === 'register') {
-      if (password.length < 10 || password.length > 72) {
-        setError('Password must be 10–72 characters.');
+      if (password.length < 8 || password.length > 72) {
+        setError('Password must be 8–72 characters.');
         return;
       }
       if (/^(.)\1+$/.test(password)) {
@@ -206,75 +189,28 @@ export const AuthModal: React.FC<AuthModalProps> = ({
             />
           </label>
 
-          <label className="flex flex-col gap-1.5">
-            <span className="text-xs font-medium text-[#cbd5e1]">Password</span>
-            <div className="relative flex items-center">
-              <input
-                type={showPassword ? 'text' : 'password'}
-                value={password}
-                onChange={(e) => setPassword(e.target.value)}
-                placeholder={mode === 'register' ? 'Minimum 10 characters' : 'Enter your password'}
-                autoComplete={mode === 'register' ? 'new-password' : 'current-password'}
-                maxLength={72}
-                className="w-full h-11 pl-3.5 pr-11 bg-[#0c0e12] border border-white/15 text-[#f5f2eb] text-sm focus:outline-none focus:border-[#e63946]"
-                required
-              />
-              <button
-                type="button"
-                onClick={() => setShowPassword((prev) => !prev)}
-                aria-label={showPassword ? 'Hide password' : 'Show password'}
-                title={showPassword ? 'Hide password' : 'Show password'}
-                className="absolute right-0 top-0 h-11 w-11 flex items-center justify-center text-[#94a3b8] hover:text-[#f5f2eb] cursor-pointer"
-              >
-                {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
-              </button>
-            </div>
-            {mode === 'register' && (
-              <div className="flex flex-col gap-1 pt-0.5">
-                <div className="flex gap-1" aria-hidden="true">
-                  {[1, 2, 3, 4].map((step) => (
-                    <span
-                      key={step}
-                      className={`h-1 flex-1 transition-colors ${
-                        step <= strength.score ? strength.color : 'bg-white/10'
-                      }`}
-                    />
-                  ))}
-                </div>
-                <div className="flex items-center justify-between text-[10px] text-[#94a3b8]">
-                  <span>10–72 characters. Mix letters and numbers for a stronger password.</span>
-                  {strength.label && <span className="font-semibold text-[#cbd5e1]">{strength.label}</span>}
-                </div>
-              </div>
-            )}
-          </label>
+          <PasswordInputWithStrength
+            label="Password"
+            value={password}
+            onChange={setPassword}
+            placeholder={mode === 'register' ? 'Minimum 8 characters' : 'Enter your password'}
+            autoComplete={mode === 'register' ? 'new-password' : 'current-password'}
+            showStrength={mode === 'register'}
+            toggleAriaLabel="password"
+            required
+          />
 
           {mode === 'register' && (
             <>
-              <label className="flex flex-col gap-1.5">
-                <span className="text-xs font-medium text-[#cbd5e1]">Confirm Password</span>
-                <div className="relative flex items-center">
-                  <input
-                    type={showConfirmPassword ? 'text' : 'password'}
-                    value={confirmPassword}
-                    onChange={(e) => setConfirmPassword(e.target.value)}
-                    placeholder="Repeat password"
-                    autoComplete="new-password"
-                    maxLength={72}
-                    className="w-full h-11 pl-3.5 pr-11 bg-[#0c0e12] border border-white/15 text-[#f5f2eb] text-sm focus:outline-none focus:border-[#e63946]"
-                    required
-                  />
-                  <button
-                    type="button"
-                    onClick={() => setShowConfirmPassword((prev) => !prev)}
-                    aria-label={showConfirmPassword ? 'Hide confirm password' : 'Show confirm password'}
-                    title={showConfirmPassword ? 'Hide password' : 'Show password'}
-                    className="absolute right-0 top-0 h-11 w-11 flex items-center justify-center text-[#94a3b8] hover:text-[#f5f2eb] cursor-pointer"
-                  >
-                    {showConfirmPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
-                  </button>
-                </div>
-              </label>
+              <PasswordInputWithStrength
+                label="Confirm Password"
+                value={confirmPassword}
+                onChange={setConfirmPassword}
+                placeholder="Repeat password"
+                autoComplete="new-password"
+                toggleAriaLabel="confirm password"
+                required
+              />
 
               <div className="flex flex-col gap-2.5 p-3.5 bg-[#0c0e12] border border-white/12">
                 <div className="flex items-center justify-between gap-3">

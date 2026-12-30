@@ -61,7 +61,7 @@ const DEFAULT_ALLOWED_ORIGINS = [
 const LOCALHOST_ORIGIN_RE = /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i;
 
 const TOKEN_VERSION_CACHE_TTL_MS = 5_000;
-const TOKEN_VERSION_CACHE_MAX_ENTRIES = 1_000;
+const TOKEN_VERSION_CACHE_MAX_ENTRIES = 500;
 
 export const MIN_RUN_DURATION_MS = 1_500;
 export const MAX_RUN_DURATION_MS = 2 * 60 * 60 * 1000; // 2h cap for endless mode
@@ -86,8 +86,14 @@ const SCRYPT_OPTIONS: crypto.ScryptOptions = {
   r: 8,
   p: 1,
 };
-const MAX_CONCURRENT_SCRYPT = 8;
-const MAX_SCRYPT_QUEUE = 24;
+const MAX_CONCURRENT_SCRYPT = Math.max(
+  1,
+  Math.min(8, Number(process.env.SCRYPT_MAX_CONCURRENCY) || 2)
+);
+const MAX_SCRYPT_QUEUE = Math.max(
+  4,
+  Math.min(32, Number(process.env.SCRYPT_MAX_QUEUE) || 14)
+);
 
 let activeScryptCount = 0;
 const scryptWaitQueue: Array<() => void> = [];
@@ -125,20 +131,20 @@ function releaseScryptSlot(): void {
 }
 
 const COMMON_WEAK_PASSWORDS = new Set([
+  '12345678',
+  '123456789',
   '1234567890',
+  '01234567',
   '0123456789',
-  '12345678901',
-  '123456789012',
-  'password12',
+  'password',
+  'password1',
   'password123',
-  'password1234',
-  'qwerty1234',
-  'qwertyuiop',
-  'letmein123',
-  'admin12345',
-  'redlinerun',
-  'redlinerunner',
-  'aaaaaaaaaa',
+  'qwerty12',
+  'qwerty123',
+  'letmein1',
+  'admin123',
+  'redline1',
+  'aaaaaaaa',
 ]);
 
 let cachedDummyHash: string | null = null;
@@ -404,8 +410,8 @@ export function validatePassword(
     }
     return { ok: true, password: raw };
   }
-  if (raw.length < 10 || raw.length > 72) {
-    return { ok: false, error: 'Password must be between 10 and 72 characters.' };
+  if (raw.length < 8 || raw.length > 72) {
+    return { ok: false, error: 'Password must be between 8 and 72 characters.' };
   }
   if (COMMON_WEAK_PASSWORDS.has(raw.toLowerCase()) || /^(.)\1+$/.test(raw)) {
     return { ok: false, error: 'Please choose a stronger, less predictable password.' };

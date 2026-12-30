@@ -434,7 +434,7 @@ export class TrafficWorld {
       car.spinAngle += car.spinVel * dt;
       car.xOffset += (car.spinVel > 0 ? 0.9 : -0.9) * dt;
       car.y += playerSpeedKmh * scrollFactor * dt;
-      if (Math.random() < 0.65 && params.onSpunOutSmoke) {
+      if (rng() < 0.65 && params.onSpunOutSmoke) {
         const cx = params.getRoadCenterX(car.y) + car.xOffset * roadHalf;
         params.onSpunOutSmoke(cx, car.y);
       }

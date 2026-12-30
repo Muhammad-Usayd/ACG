@@ -5,9 +5,14 @@ export const TitleLogo: React.FC = () => {
   return (
     <div className="flex flex-col gap-1.5 sm:gap-2.5">
       <div className="flex items-center gap-2.5">
+        <img
+          src="/assets/images/game_app_icon.jpg"
+          alt="Redline Runner Crest"
+          className="w-7 h-7 object-cover border border-white/20 shadow-sm shrink-0"
+        />
         <svg
-          width="38"
-          height="20"
+          width="32"
+          height="18"
           viewBox="0 0 44 24"
           fill="none"
           xmlns="http://www.w3.org/2000/svg"

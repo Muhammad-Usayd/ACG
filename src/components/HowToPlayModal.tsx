@@ -53,6 +53,24 @@ export const HowToPlayModal: React.FC<HowToPlayModalProps> = ({ onClose }) => {
         </div>
 
         <div className="flex-1 overflow-y-auto pr-1 flex flex-col gap-4 text-xs sm:text-sm text-[#cbd5e1]">
+          {/* Panoramic Biome Showcase Banner */}
+          <div className="relative overflow-hidden border border-white/15 bg-[#090b10]">
+            <img
+              src="/assets/images/biomes_showcase.jpg"
+              alt="Redline Runner Biomes: Canyon, Pine Forest, Coastal Highway, and Industrial Port"
+              className="w-full h-28 sm:h-36 object-cover"
+              loading="lazy"
+            />
+            <div className="absolute inset-0 bg-gradient-to-t from-[#12151d] via-[#12151d]/30 to-transparent flex items-end justify-between p-3">
+              <span className="text-[11px] sm:text-xs font-semibold tracking-wider uppercase text-[#f5f2eb] drop-shadow">
+                4 Biomes: Canyon · Pine · Coast · Industrial
+              </span>
+              <span className="text-[10px] text-[#cbd5e1] tracking-widest uppercase bg-black/60 px-2 py-0.5 border border-white/15">
+                Dynamic Weather
+              </span>
+            </div>
+          </div>
+
           {/* Controls */}
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <div className="p-3.5 bg-[#0c0e12] border border-white/12 flex flex-col gap-2">
@@ -93,7 +111,15 @@ export const HowToPlayModal: React.FC<HowToPlayModalProps> = ({ onClose }) => {
               </p>
             </div>
 
-            <div className="p-3.5 bg-[#0c0e12] border border-white/12 flex flex-col gap-1.5">
+            <div className="p-3.5 bg-[#0c0e12] border border-white/12 flex flex-col gap-2">
+              <div className="relative overflow-hidden border border-white/10">
+                <img
+                  src="/assets/images/rival_pursuit_card.jpg"
+                  alt="Chief Interceptor Boss Pursuit"
+                  className="w-full h-24 object-cover"
+                  loading="lazy"
+                />
+              </div>
               <div className="flex items-center gap-2 text-[#f5f2eb] font-semibold text-xs uppercase tracking-wider">
                 <ShieldAlert className="w-4 h-4 text-[#f59e0b]" />
                 <span>Boss Pursuits &amp; Road Events</span>
